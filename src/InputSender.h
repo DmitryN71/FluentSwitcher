@@ -90,10 +90,31 @@ public:
 	}
 	static void SendWithPause(const CHotKey& key)
 	{
+		if (key.Size() == 0) return;
+		// Модификатор и основная клавиша отдельно с паузами (SleepMs): иначе быстрое Ctrl+V в занятом окне
+		// (после смены раскладки или повторной конвертации) иногда приходит уже без Ctrl и заменяет текст на "v".
+		if (key.Size() == 2) {
+			const TKeyCode* p = key.begin();
+			if (CHotKey::IsKnownMods(p[0]) && !CHotKey::IsKnownMods(p[1])) {
+				auto one = [](TKeyCode vk, KeyState st) {
+					InputSender is;
+					is.Add(vk, st);
+					is.Send();
+				};
+				one(p[0], KEY_STATE_DOWN);
+				SleepMs(10);
+				one(p[1], KEY_STATE_DOWN);
+				SleepMs(15);
+				one(p[1], KEY_STATE_UP);
+				SleepMs(10);
+				one(p[0], KEY_STATE_UP);
+				return;
+			}
+		}
 		InputSender is;
 		is.AddDownVk(key);
 		is.Send();
-		Sleep(1);
+		SleepMs(15);
 		is.Clear();
 		is.AddUpVk(key);
 		is.Send();

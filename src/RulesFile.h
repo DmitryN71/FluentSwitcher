@@ -43,6 +43,8 @@ inline const ListInfo kLists[] = {
 	{ "short_ru", &Rules::Lists::shortRu, Alphabet::Cyrillic, kMaxLength },
 	{ "keep_en", &Rules::Lists::keepEn, Alphabet::Latin, kMaxLength },
 	{ "keep_ru", &Rules::Lists::keepRu, Alphabet::Cyrillic, kMaxLength },
+	{ "except_en", &Rules::Lists::exceptEn, Alphabet::Latin, kMaxLength },
+	{ "except_ru", &Rules::Lists::exceptRu, Alphabet::Cyrillic, kMaxLength },
 	{ "dotted_ru", &Rules::Lists::dottedRu, Alphabet::CyrillicDots, kMaxLength },
 	{ "number_en", &Rules::Lists::numberEn, Alphabet::Latin, 4 }, // длиннее четырёх движок не смотрит (NumberFix)
 	{ "number_ru", &Rules::Lists::numberRu, Alphabet::Cyrillic, 4 },

@@ -414,7 +414,14 @@ LRESULT CALLBACK Hooker::HookerKeyboard::LowLevelKeyboardProc(
 				// после каждого короткого слова - лишние отправленные заново нажатия.
 				const bool twoCaps = end.twoCaps && cfg->two_caps;
 				const bool loneI = end.loneI && cfg->fix_lone_i && KeyHold::EnglishLayout();
-				const bool check = KeyHold::CanStart() && !otherKey && (mods == 0 || modEnter || shiftSpace) && g_enabled.IsEnabled() &&
+				// Чужие синтетические Tab и "+" (PhraseExpress и др. текстовые экспандеры) и мгновенные пачки автозамены
+				// не придерживаем, чтобы вставка фразы не перемешивала клавиши (форум, ramanuki, 08.12.2026). Одиночный
+				// Enter оставляем (AutoHotkey Ctrl+Enter -> Enter), а человеческий темп RustDesk/AnyDesk работает как обычно.
+				const bool foreignBurst = isInjected && !replayed &&
+					KeyHold::injectedAt != 0 && KeyHold::now() - KeyHold::injectedAt <= 15 && KeyHold::injectedFast >= 1;
+				const bool foreignEnd = (isInjected && !replayed && (vkCode == VK_TAB || plus)) || foreignBurst;
+				if (isInjected && !replayed) KeyHold::NoteInjectedBurst(vkCode, k->dwExtraInfo);
+				const bool check = !foreignEnd && KeyHold::CanStart() && !otherKey && (mods == 0 || modEnter || shiftSpace) && g_enabled.IsEnabled() &&
 					(twoCaps || loneI || ((end.letters || end.number) && cfg->autoswitch)) && canHold() &&
 					(autoswitchHere() || (twoCaps && !KeyHold::LatinLayout()));
 				if (check && vkCode != VK_SPACE) {
@@ -456,7 +463,7 @@ LRESULT CALLBACK Hooker::HookerKeyboard::LowLevelKeyboardProc(
 					KeyHold::SetBackslash(lays);
 				}
 				const bool letter = KeyHold::Track(vkCode, curk.HasMod(VK_SHIFT), iscaps == 1, command, curKeys.IsHold(),
-					curk.HasMod(VK_CONTROL) && curk.HasMod(VK_MENU), isInjected && !replayed);
+					curk.HasMod(VK_CONTROL) && curk.HasMod(VK_MENU), isInjected && !replayed, k->dwExtraInfo);
 				// Слово "Переключать всегда" набрано целиком - и без "Не ждать конца слова", с любой буквы (KeyHold::ForcedPoint).
 				early = letter && cfg->autoswitch && g_enabled.IsEnabled() && KeyHold::CanStart() &&
 					((cfg->autoswitch_early && KeyHold::EarlyPoint()) || KeyHold::ForcedPoint());

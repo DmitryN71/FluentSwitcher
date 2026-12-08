@@ -257,6 +257,36 @@ inline bool Excepted(const std::wstring& typed, const std::wstring& there, const
 	return false;
 }
 
+// Глобальные исключения из rules.json (except_en, except_ru): не переключать слово поверх словарей Windows
+// (разговорное или редкое слово в любой из двух форм). Пользовательский список "Переключать всегда" главнее.
+inline bool RuleExcepted(const std::wstring& typed, const std::wstring& there) {
+	const Rules::Lists& r = Rules::Current();
+	if (r.exceptEn.empty() && r.exceptRu.empty()) return false;
+	const auto tl = Lower(Letters(typed).core), al = Lower(Letters(there).core);
+	auto has = [&](const std::wstring& w) {
+		return !w.empty() && (r.exceptEn.contains(w) || r.exceptRu.contains(w));
+	};
+	return has(tl) || has(al);
+}
+
+inline bool RuleExceptedEarly(const std::wstring& typed, const std::wstring& there) {
+	const Rules::Lists& r = Rules::Current();
+	if (r.exceptEn.empty() && r.exceptRu.empty()) return false;
+	const std::wstring tl = Lower(Letters(typed).core), al = Lower(Letters(there).core);
+	auto matches = [&](const Rules::Words& list) {
+		for (const auto& el : list) {
+			if (el.empty()) continue;
+			for (const std::wstring* w : { &tl, &al }) {
+				if (w->empty()) continue;
+				if (el.size() >= w->size() && el.compare(0, w->size(), *w) == 0) return true;
+				if (el.size() >= 3 && w->size() >= el.size() && w->compare(0, el.size(), el) == 0) return true;
+			}
+		}
+		return false;
+	};
+	return matches(r.exceptEn) || matches(r.exceptRu);
+}
+
 // Слово из списка "Переключать всегда" (в том виде, какой нужен: the, a): там - оно, а набрано не оно (набранное
 // правильно не трогаем). Через дефис - тоже, и с частью в одну букву ("e-Residency", "ВСХВ-ВДНХ-ВВЦ"): словарь его
 // не проверяет (Дмитрий и Maz на форуме, 10.10).
@@ -553,6 +583,7 @@ inline const char* Skip(const std::wstring& typed, const std::wstring& there, si
 	    !TwoLettersPlusSign(typed, t, a))
 		return "a short word with a sign after it";
 	if (Excepted(typed, there, exceptions)) return "exception";
+	if (RuleExcepted(typed, there)) return "rule exception";
 	return nullptr;
 }
 
@@ -1268,7 +1299,8 @@ inline bool KnownShortEarly(const std::wstring& typed, const std::wstring& there
 	for (size_t i = 1; i < a.core.size(); i++)
 		if (TwoCaps::IsUpper(a.core[i]) && !AllUpper(a.core)) return false;
 	if (!KnownShort(typed, there, typedLanguage, thereLanguage, spellTyped) ||
-	    ExceptedEarly(typed, there, exceptions) || ExceptionAhead(typed, there, exceptions))
+	    ExceptedEarly(typed, there, exceptions) || ExceptionAhead(typed, there, exceptions) ||
+	    RuleExceptedEarly(typed, there))
 		return false;
 	// ПРОПИСНЫЕ русские сокращения со знаками Shift ("C<G" - СБП, "H:L" - РЖД, ":R{" - ЖКХ, "CL\"R" - СДЭК; не с кавычки
 	// в начале - так начинается и цитата латиницей): со строчными знаками (";r[", "cg,") ждут дефиса или пробела.
@@ -1336,7 +1368,7 @@ inline bool KnownShortBeforeHyphen(const std::wstring& typed, const std::wstring
 	// Начало слова своего языка тут не мешает ("зва" - звать): дефис кончил часть, слово ли она - решает словарь
 	// (KnownShort: набранное - не слово).
 	return KnownShort(head, headThere, typedLanguage, thereLanguage, spellTyped) &&
-		!ExceptedEarly(head, headThere, exceptions);
+		!ExceptedEarly(head, headThere, exceptions) && !RuleExceptedEarly(head, headThere);
 }
 
 // Частое короткое слово своего языка ("шт", "руб", "ул", "gb"): правило конца слова его не трогает, даже если словарь
@@ -1357,7 +1389,7 @@ inline bool WordBeforeHyphen(const std::wstring& typed, const std::wstring& ther
 	const std::wstring head = typed.substr(0, typed.size() - 1), headThere = there.substr(0, there.size() - 1);
 	const Part ht = Letters(head), ha = Letters(headThere);
 	if (ha.core.size() < 3 || ha.begin > 0 || ha.end != headThere.size()) return false;
-	if (ExceptedEarly(head, headThere, exceptions)) return false;
+	if (ExceptedEarly(head, headThere, exceptions) || RuleExceptedEarly(head, headThere)) return false;
 	const std::wstring hl = Lower(ht.core);
 	if (!ht.core.empty() && !ShortWords::NotWord(hl, typedLanguage) && WordStart::IsWord(hl, typedLanguage, false))
 		return false;
@@ -1421,6 +1453,7 @@ inline EarlyVerdict DecideEarly(const std::wstring& typed, const std::wstring& t
 	if (a.core.size() < minLetters) return { Early::NotYet, "too short" };
 	if (!vowel) return { Early::NotYet, "no vowels yet" }; // "ыек" - str..., но и "кгы" - не слово
 	if (ExceptedEarly(typed, there, exceptions)) return { Early::NotYet, "exception" };
+	if (RuleExceptedEarly(typed, there)) return { Early::NotYet, "rule exception" };
 	// Буквой раньше и сейчас. Знак в начале, который там буква (",elm" - "будь"), - решит конец слова: посреди слова
 	// кавычка и скобка - обычное начало ("\"cre" - не "Эску", "<htt" - не "Брее").
 	for (size_t n : { typed.size() - 1, typed.size() }) {

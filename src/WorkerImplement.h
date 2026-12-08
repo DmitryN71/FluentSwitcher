@@ -426,6 +426,7 @@ class WorkerImplement {
         CHotKey key;
     } m_singleSwitch;
     ULONGLONG m_dwLastCtrlCReqvest = 0;
+    uint64_t m_clipGen = 0; // номер операции с буфером: старый отложенный restore() не трогает новую конвертацию
     EClipRequest m_clipRequest = CLRMY_NONE;
     DWORD m_dwIdThreadForeground = -1;
     DWORD m_dwIdProcoreground = -1;

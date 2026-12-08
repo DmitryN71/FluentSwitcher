@@ -7,6 +7,7 @@
 #include <atlbase.h>
 #include <UIAutomation.h>
 #include <cwchar>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -180,21 +181,30 @@ inline bool BeforeCaret(IUIAutomationElement* el, int count, std::wstring& text,
 
 // В поле сейчас выделен текст (подставленное продолжение после каретки в адресной строке браузера: "ЦУФЕР[ук]",
 // "GJUJL[f]"): первое нажатие Backspace сотрёт это выделение, а не последнюю набранную букву.
-inline bool HasSelection(IUIAutomationElement* el, const std::wstring& typed = {}) {
-	if (!el) return false;
+// nullopt - поле не поддерживает проверку выделения или не ответило (различаем "точно нет" и "неизвестно").
+inline std::optional<bool> HasSelection(IUIAutomationElement* el, const std::wstring& typed = {},
+                                        bool checkAllRanges = false) {
+	if (!el) return std::nullopt;
 	CComPtr<IUIAutomationTextPattern> tp;
 	CComPtr<IUIAutomationTextRangeArray> sel;
-	CComPtr<IUIAutomationTextRange> range;
 	int n = 0;
 	if (SUCCEEDED(el->GetCurrentPatternAs(UIA_TextPatternId, IID_PPV_ARGS(&tp))) && tp) {
-		if (SUCCEEDED(tp->GetSelection(&sel)) && sel && SUCCEEDED(sel->get_Length(&n)) && n >= 1 &&
-			SUCCEEDED(sel->GetElement(0, &range)) && range) {
+		if (FAILED(tp->GetSelection(&sel)) || !sel || FAILED(sel->get_Length(&n)))
+			return std::nullopt;
+		bool unknown = false;
+		for (int i = 0; i < n; ++i) {
+			CComPtr<IUIAutomationTextRange> range;
 			// В Windows 10 conhost.exe (UiaTextRangeBase::CompareEndpoints) для пустого курсора возвращает cmp = -1,
 			// хотя выделения нет (GitHub #4); GetText(1) там же честно отдаёт пустую строку, а в реальном выделении
 			// всегда есть хотя бы один символ.
 			CComBSTR s;
-			if (SUCCEEDED(range->GetText(1, &s)) && s && s.Length() > 0) return true;
+			if (FAILED(sel->GetElement(i, &range)) || !range || FAILED(range->GetText(1, &s)))
+				unknown = true;
+			else if (s && s.Length() > 0)
+				return true;
+			if (!checkAllRanges) break;
 		}
+		if (unknown) return std::nullopt;
 		return false;
 	}
 	if (!typed.empty()) {
@@ -205,7 +215,7 @@ inline bool HasSelection(IUIAutomationElement* el, const std::wstring& typed = {
 			!iswspace(val[typed.size()]) && _wcsnicmp(val, typed.c_str(), typed.size()) == 0)
 			return true;
 	}
-	return false;
+	return std::nullopt;
 }
 
 }

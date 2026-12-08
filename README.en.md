@@ -28,7 +28,11 @@ free and open source under GPL-3.0.
   a hyphen, an abbreviation or word before the hyphen switches right at it ("ЕСЗ-сервер" - "TCP-сервер"), and when only one part is in the wrong layout, only that part is fixed: "API-rk.x" - "API-ключ", "legacy-yfcnhjqrb" -
   "legacy-настройки", and so does Shift twice.
   English with an apostrophe: "Шэь" - "I'm", "вщтэе" - "don't". Words run together with capitals: "СфзыДщсл" -
-  "CapsLock". Text another program types (AutoHotkey and the like; so the On-Screen Keyboard and Mouse Without Borders too), words with digits (but for common designations such as MP3, B2B, UTF-8, x64, and words with digits in front from "Always switch": "7яшз" - 7zip), other abbreviations (NASA, ВДНХ), a word right after "\" (abbreviations of templates, paths: "\рекв", C:\Users), a word typed again after the layout was switched by
+  "CapsLock". Text another program blasts in a burst (AutoHotkey hotstrings, PhraseExpress, and the like; normal typing
+  over RustDesk, AnyDesk, the On-Screen Keyboard, and Mouse Without Borders still works), words with digits (but for
+  common designations such as MP3, B2B, UTF-8, x64, and words with digits in front from "Always switch": "7яшз" - 7zip),
+  other abbreviations (NASA, ВДНХ), a word right after "\" (abbreviations of templates, paths: "\рекв", C:\Users), a
+  word typed again after the layout was switched by
   hand right after a fix, passwords, the console (but for the console apps listed, such as far.exe) and the apps of "No automatic switch in apps" are left alone; fixed
   by mistake - "Fix the last word" right after it brings the word back, and the third time remembers it; a word
   you keep fixing by hand goes to "Always switch" the third time, a word with hyphens too (e-Residency, ВСХВ-ВДНХ-ВВЦ), and with digits in front (4pda). A word of "Always switch" is switched as soon as it is typed whole, with no space. The lists are edited in a window of their own: one field adds and finds a word, each shows how it looks in the other layout; "Always switch" shows what is typed and what it becomes ("реез -> http"), either can be typed in, and the ⇄ button turns the direction; the words the app learned are marked; the order is by date or alphabetical ("Always switch" - by what is typed or by what it becomes). The journal

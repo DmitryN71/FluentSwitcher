@@ -280,11 +280,12 @@ bool IsConsole() { return KeyHold::IsConsoleWindow(GetForegroundWindow()); }
 // В поле в фокусе сейчас выделен текст (подставленное продолжение в адресной строке браузера: "ЦУФЕР[ук]", "GJUJL[f]"):
 // первое нажатие Backspace сотрёт его, и чтобы стереть само набранное слово, нужен ещё один Backspace. В консоли
 // встроенного автодополнения выделением нет, не спрашиваем UIA (GitHub #4).
-bool HasSelectionUia(const std::wstring& typed) {
-    if (IsConsole()) return false;
+std::optional<bool> HasSelectionUia(const std::wstring& typed, bool checkAllRanges = false) {
+    if (IsConsole()) return std::nullopt;
     IUIAutomation* uia = Uia();
     CComPtr<IUIAutomationElement> el;
-    return uia && SUCCEEDED(uia->GetFocusedElement(&el)) && el && FieldText::HasSelection(el, typed);
+    if (!uia || FAILED(uia->GetFocusedElement(&el)) || !el) return std::nullopt;
+    return FieldText::HasSelection(el, typed, checkAllRanges);
 }
 
 // Программа впереди: имя файла (для журнала автопереключения).
@@ -630,7 +631,9 @@ bool WorkerImplement::AutoSwitchLastWord(bool afterSpace, bool atSign) {
         // И сокращение из встроенного списка, которое словарь не решит: "ГЫИ" - USB, "BYY" - ИНН, "Секд" - Ctrl, "зды" - pls,
         // "АИЩ" - FBO (AutoSwitch::KnownShort).
         const bool known = !address && AutoSwitch::KnownShort(typed, there, lang, otherLang, spellEvenCaps);
-        const bool force = (address || known || AutoSwitch::Forced(typed, there, forced)) &&
+        const bool userForced = AutoSwitch::Forced(typed, there, forced);
+        const bool ruleExcept = AutoSwitch::RuleExcepted(typed, there);
+        const bool force = (userForced || ((address || known) && !ruleExcept)) &&
                            !AutoSwitch::Excepted(typed, there, exceptions);
         const char* foreign = nullptr; // там не слово, но набранное - не своего языка: почему (для журнала)
         auto shortWord = AutoSwitch::Short::No;
@@ -677,7 +680,7 @@ bool WorkerImplement::AutoSwitchLastWord(bool afterSpace, bool atSign) {
             // не из списка. После клика или стрелок - как выше.
             if (why && (strcmp(why, "abbreviation") == 0 || strcmp(why, "no vowels (an abbreviation)") == 0 ||
                         strcmp(why, "not a word in the other layout") == 0) &&
-                !AutoSwitch::Excepted(typed, there, exceptions) &&
+                !AutoSwitch::Excepted(typed, there, exceptions) && !ruleExcept &&
                 AutoSwitch::CapsNotRussian(typed, there, lang, otherLang, spellEvenCaps, suggestions(lay)) &&
                 (afterBoundary() || boundary != 0)) {
                 foreign = "capitals no Russian word has";
@@ -695,7 +698,7 @@ bool WorkerImplement::AutoSwitchLastWord(bool afterSpace, bool atSign) {
             if (!why && AutoSwitch::FrequentAsTyped(typed, lang))
                 why = "a frequent short word as typed";
             // Короткое слово, которое словарь пропускает (ns - "ты", tot - "еще", "f&" - "а?"): по частоте и соседям.
-            if (why && !AutoSwitch::Excepted(typed, there, exceptions) &&
+            if (why && !AutoSwitch::Excepted(typed, there, exceptions) && !ruleExcept &&
                 (strcmp(why, "too short") == 0 || strcmp(why, "a word as typed") == 0 ||
                  strcmp(why, "a short word with a sign after it") == 0)) {
                 shortWord = AutoSwitch::ShortWord(typed, there, lang, otherLang, context(), dictionary(lay));
@@ -711,7 +714,9 @@ bool WorkerImplement::AutoSwitchLastWord(bool afterSpace, bool atSign) {
                 // "ПшеРги-репозиторий" - "GitHub-репозиторий"; AutoSwitch::HyphenHead).
                 auto partSwitches = [&](const std::wstring& ty, const std::wstring& th, bool allowShort) {
                     if (AutoSwitch::Excepted(ty, th, exceptions)) return false;
-                    if (AutoSwitch::Forced(ty, th, forced) || AutoSwitch::KnownShort(ty, th, lang, otherLang, spellEvenCaps))
+                    if (AutoSwitch::Forced(ty, th, forced)) return true;
+                    if (AutoSwitch::RuleExcepted(ty, th)) return false;
+                    if (AutoSwitch::KnownShort(ty, th, lang, otherLang, spellEvenCaps))
                         return true;
                     if (!allowShort && AutoSwitch::Letters(th).core.size() < 3) return false;
                     const bool partCaps = AutoSwitch::CapsWord(ty, th);
@@ -1586,7 +1591,9 @@ TStatus WorkerImplement::GetClipStringCallback() {
 
     // Старое содержимое буфера - на место. После Ctrl+V - не сразу: программа читает буфер, когда
     // обработает нажатие, и слишком раннее восстановление вставило бы старое содержимое.
-    auto restore = [this] {
+    const uint64_t clipGen = m_clipGen;
+    auto restore = [this, clipGen] {
+        if (clipGen != m_clipGen) return; // за 250 мс уже началась новая конвертация - не перетирать буфер старым restore
         if (m_clipWorker.HasBackup()) {
             RequestWaitClip(CLRMY_hk_RESTORE);  // делаем это только чтобы не вызывалась очистка формата
             m_clipWorker.Restore();
@@ -1750,11 +1757,33 @@ TStatus WorkerImplement::RunProcess(HotKeyType hk, bool after_wait) {
 // Notepad++ и другие редакторы на Scintilla без выделения копируют по Ctrl+C всю строку: "выделенное" оказывалось этой
 // строкой, и исправленная вставлялась на место курсора - строка дописывалась (форум, init0, 13.10.2026: "GhbdtnПривет",
 // когда набранного слова уже не было и "Shift дважды" взялся за выделенное). Выделено ли - спрашиваем сам редактор.
-static bool NothingSelectedInScintilla(HWND focus) {
+static std::optional<bool> NothingSelectedInScintilla(HWND focus) {
     wchar_t cls[32] = {};
-    if (!focus || !GetClassNameW(focus, cls, (int)std::size(cls)) || wcsncmp(cls, L"Scintilla", 9) != 0) return false;
+    if (!focus || !GetClassNameW(focus, cls, (int)std::size(cls)) || wcsncmp(cls, L"Scintilla", 9) != 0)
+        return std::nullopt;
     DWORD_PTR empty = 0;
-    return SendMessageTimeoutW(focus, 2650 /*SCI_GETSELECTIONEMPTY*/, 0, 0, SMTO_ABORTIFHUNG, 200, &empty) && empty;
+    if (!SendMessageTimeoutW(focus, 2650 /*SCI_GETSELECTIONEMPTY*/, 0, 0, SMTO_ABORTIFHUNG, 200, &empty))
+        return std::nullopt;
+    return empty != 0;
+}
+
+// Классические Win32-поля Edit (Total Commander, диалоги, где UIA TextPattern может не отвечать):
+// EM_GETSEL без указателей безопасно работает межпроцессно и возвращает MAKELONG(start, end) до 65 535 знаков.
+static std::optional<bool> HasSelectionEdit(HWND focus) {
+    wchar_t cls[32] = {};
+    if (!focus || !GetClassNameW(focus, cls, (int)std::size(cls)) || _wcsicmp(cls, L"Edit") != 0)
+        return std::nullopt;
+    DWORD_PTR len = 0;
+    if (!SendMessageTimeoutW(focus, WM_GETTEXTLENGTH, 0, 0, SMTO_ABORTIFHUNG, 100, &len) || len >= 65000)
+        return std::nullopt;
+    DWORD_PTR sel = 0;
+    if (!SendMessageTimeoutW(focus, EM_GETSEL, 0, 0, SMTO_ABORTIFHUNG, 100, &sel))
+        return std::nullopt;
+    return LOWORD((DWORD)sel) != HIWORD((DWORD)sel);
+}
+
+static bool IsSelectionHotKey(HotKeyType hk) {
+    return Utils::is_in(hk, hk_RevertSelelected, hk_toUpperSelected, hk_InvertCaseSelected, hk_TranslitSelected);
 }
 
 void WorkerImplement::ProcessOurHotKey(Message_Hotkey&& keyData) {
@@ -1796,19 +1825,52 @@ void WorkerImplement::ProcessOurHotKey(Message_Hotkey&& keyData) {
 
     GETCONF;
 
+    auto detectSelection = []() -> std::optional<bool> {
+        HWND focus = nullptr;
+        Utils::GetFocusWindow(focus);
+        if (const auto empty = NothingSelectedInScintilla(focus); empty.has_value())
+            return !*empty;
+        if (const auto uia = HasSelectionUia({}, true); uia.has_value())
+            return uia;
+        return HasSelectionEdit(focus);
+    };
+
     if (IsNeedSavedWords(hk) && !m_cycleList.HasAnySymbol()) {
-        bool found = false;
+        HotKeyType first = hk_NULL;
+        HotKeyType withSelection = hk_NULL;
+        HotKeyType withLine = hk_NULL;
         for (const auto& [hk2, key2] : cfg->All_hot_keys()) {
             if (!IsNeedSavedWords(hk2) && key.Compare(key2)) {
-                // Есть точно такой же хот-кей, не требующий сохраненных слов, используем его.
-                hk = hk2;
-                found = true;
-                break;
+                if (first == hk_NULL) first = hk2;
+                if (IsSelectionHotKey(hk2) && withSelection == hk_NULL) withSelection = hk2;
+                if (hk2 == hk_RevertLine && withLine == hk_NULL) withLine = hk2;
             }
         }
-        if (!found) {
+        if (withSelection != hk_NULL && withLine != hk_NULL) {
+            // На одном сочетании и выделение, и "с начала строки": выбираем по наличию выделения (форум, 08.12.2026).
+            const auto sel = detectSelection();
+            hk = sel.has_value() ? (*sel ? withSelection : withLine) : first;
+        } else if (first != hk_NULL) {
+            // Есть точно такой же хот-кей, не требующий сохраненных слов, используем его.
+            hk = first;
+        } else {
             LOG_ANY(L"skip hotkey {} because no saved word", (int)hk);
             return;
+        }
+    } else if (g_enabled.IsEnabled() && (IsSelectionHotKey(hk) || hk == hk_RevertLine)) {
+        // Одно сочетание назначено и на выделенный текст, и на "с начала строки" (без hk_RevertLastWord):
+        // есть выделение - работаем с выделенным, нет - с начала строки. Дефолтную пару RevertLastWord + RevertSelected
+        // при наличии набранного слова не трогаем (автодополнение выделением в адресной строке браузера).
+        HotKeyType withSelection = hk_NULL;
+        HotKeyType withLine = hk_NULL;
+        for (const auto& [hk2, key2] : cfg->All_hot_keys()) {
+            if (!key.Compare(key2)) continue;
+            if (IsSelectionHotKey(hk2) && withSelection == hk_NULL) withSelection = hk2;
+            if (hk2 == hk_RevertLine && withLine == hk_NULL) withLine = hk2;
+        }
+        if (withSelection != hk_NULL && withLine != hk_NULL) {
+            if (const auto sel = detectSelection(); sel.has_value())
+                hk = *sel ? withSelection : withLine;
         }
     }
 
@@ -1948,32 +2010,35 @@ void WorkerImplement::ProcessOurHotKey(Message_Hotkey&& keyData) {
 
         // REVERT AND CHANGE LAYOUT
 
-        if (Utils::is_in(hk, hk_RevertSelelected, hk_toUpperSelected, hk_InvertCaseSelected, hk_RevertLine, hk_TranslitSelected)) {
-            if (hk != hk_RevertLine && NothingSelectedInScintilla(topWndInfo2.hwnd_top)) {
+        if (IsSelectionHotKey(hk) || hk == hk_RevertLine) {
+            if (hk != hk_RevertLine && NothingSelectedInScintilla(topWndInfo2.hwnd_top).value_or(false)) {
                 LOG_ANY("nothing selected (Scintilla): skip");
                 RETURN_SUCCESS;
             }
             // "Буфер занят" - до конца восстановления (GetClipStringCallback). Если буфер так и не
             // изменится (ничего не выделено), сигнал снимется сам через 3 с.
+            const uint64_t clipGen = ++m_clipGen;
             int busy = m_clipWorker.busy.Set();
             Worker()->PostMsg([this, busy](auto) { m_clipWorker.busy.Reset(busy); }, 3000);
             // m_savedClipData = m_clipWorker.getCurString();
             RequestWaitClip(CLRMY_GET_FROM_CLIP);  // регистрируем запрос.
             LOG_ANY(L"save buff");
-            m_clipWorker.BackupCurrent();
+            // При быстрой повторной конвертации (чаще 250 мс) сохраняем исходный буфер до первой из них.
+            if (!m_clipWorker.HasBackup()) m_clipWorker.BackupCurrent();
             if (m_clipWorker.HasBackup()) {
                 // пулим очистку памяти на всякий случай
                 Worker()->PostMsg(
-                    [this](auto w) {
-                        if ((GetTickCount64() - m_dwLastCtrlCReqvest) > 7000) {
+                    [this, clipGen](auto w) {
+                        if (clipGen == m_clipGen && (GetTickCount64() - m_dwLastCtrlCReqvest) > 7000) {
                             m_clipWorker.ClearBackup();
                         }
                     },
                     10000);
             }
             if (hk == hk_RevertLine) {
-                // Выделить от курсора до начала строки; дальше - как выделенный текст.
+                // Выделить от курсора до начала строки; короткая пауза, чтобы окно успело выделить до Ctrl+C.
                 InputSender::SendWithPause(CHotKey(VK_LSHIFT, VK_HOME));
+                InputSender::SleepMs(15);
             }
             IFS_RET(ProcessRevert({.flags = SW_CLIENT_CTRLC}));
             RETURN_SUCCESS;
@@ -2081,7 +2146,7 @@ TStatus WorkerImplement::ProcessRevert(ContextRevert&& ctxRevert) {
             }
             typed += c;
         }
-        const bool extraBack = HasSelectionUia(typed);
+        const bool extraBack = HasSelectionUia(typed).value_or(false);
         if (extraBack) LOG_ANY(L"revert: selection in the field, +1 Backspace");
         InputSender::SendVkKeyPaced(VK_BACK, ctxRevert.keylist.size() + (extraBack ? 1 : 0), delay, stop);
         PauseAfterErase(); // новый Блокнот теряет первую букву, если она приходит сразу за стиранием
@@ -2112,13 +2177,19 @@ TStatus WorkerImplement::ProcessRevert(ContextRevert&& ctxRevert) {
 
     if (TestFlag(ctxRevert.flags, SW_CLIENT_CTRLC)) {
         LOG_ANY(L"Send ctrlc...");
-        CHotKey ctrlc(VK_CONTROL, VKE_C);
+        CHotKey ctrlc(VK_LCONTROL, VKE_C);
         InputSender::SendWithPause(ctrlc);
     }
 
     if (TestFlag(ctxRevert.flags, SW_CLIENT_CTRLV)) {
-        CHotKey ctrlc(VK_CONTROL, VKE_V);
-        InputSender::SendWithPause(ctrlc);
+        HWND focus = nullptr;
+        if (topWndInfo2.hwnd_top && (Utils::GetFocusWindow(focus) != SW_ERR_SUCCESS || focus != topWndInfo2.hwnd_top)) {
+            LOG_ANY(L"paste stopped: focus changed");
+            RETURN_SUCCESS;
+        }
+        if (TestFlag(ctxRevert.flags, SW_CLIENT_SetLang) && ctxRevert.lay) InputSender::SleepMs(15);
+        CHotKey ctrlv(VK_LCONTROL, VKE_V);
+        InputSender::SendWithPause(ctrlv);
     }
 
     LOG_ANY(L"Revert complete");

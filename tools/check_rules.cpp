@@ -102,6 +102,10 @@ static void Check(const char* path) {
 		if (l.keepEn.contains(w)) Error(file, "short_en and keep_en both have " + U8(w));
 	for (const auto& w : l.shortRu)
 		if (l.keepRu.contains(w)) Error(file, "short_ru and keep_ru both have " + U8(w));
+	for (const auto& w : l.shortEn)
+		if (l.exceptEn.contains(w)) Error(file, "short_en and except_en both have " + U8(w));
+	for (const auto& w : l.shortRu)
+		if (l.exceptRu.contains(w)) Error(file, "short_ru and except_ru both have " + U8(w));
 	for (const auto& w : words("short_en", "add")) {
 		const std::wstring other = Keys(w, kEn, kRu);
 		if (Frequent(other, L"ru-RU")) Error(file, "short_en " + U8(w) + ": in the Russian layout it is the frequent " + U8(other));

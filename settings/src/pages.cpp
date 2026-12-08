@@ -2341,10 +2341,11 @@ void SettingsFrame::BuildLayouts()
     const bool switches = layouts.is_array() && (layouts.size() >= 3 || anyOff);
     if (layouts.is_array() && !layouts.empty())
     {
-        wxString about = T("Своё сочетание раскладки включает сразу её: например, левый Ctrl – английскую, правый – русскую");
+        wxString about = T("Свое сочетание раскладки включает сразу ее (например, левый Ctrl – английскую, правый – "
+                           "русскую); одно сочетание у нескольких раскладок переключает их по кругу");
         if (switches)
-            about += ". " + T("Переключатель – участвует ли раскладка в переключении и исправлении: выключите ту, что "
-                              "нужна редко");
+            about += ". " + T("Переключатель – участвует ли раскладка в «Следующей раскладке» и исправлении: выключите "
+                              "ту, что нужна редко");
         wxStaticText* intro = FluentText(m_page, about, 9, g.text2);
         intro->Wrap(FromDIP(560));
         m_column->Add(intro, 0, wxLEFT | wxBOTTOM, FromDIP(4));

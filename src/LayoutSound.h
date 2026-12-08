@@ -9,12 +9,17 @@
 
 #include <mmsystem.h>
 #include <mmdeviceapi.h>
+#include <audioclient.h>
 #include <endpointvolume.h>
 #include <wrl/client.h>
 
+#include <atomic>
+#include <condition_variable>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #pragma comment(lib, "winmm.lib")
@@ -22,9 +27,59 @@
 class LayoutSound {
 	HKL m_last = 0;
 	ULONGLONG m_fixAt = 0; // когда началось последнее исправление: его смена раскладки - без звука переключения
-	std::map<std::wstring, std::vector<char>> m_cache; // "<файл>|<громкость>|<причина тишины>|<мс>" -> WAV в памяти (играет из неё)
+	std::map<std::wstring, std::vector<char>> m_cache; // "<файл>|<громкость>|<причина тишины>|<мс>" -> WAV в памяти
+
+	// Рабочий поток воспроизведения через WASAPI (1.6.7): WinMM PlaySoundW в долгоживущем процессе после гибернации в RDP
+	// терял пересозданный Remote Audio до перезапуска FluentSwitcher. На каждый звук заново берётся текущий endpoint по
+	// умолчанию, открывается IAudioClient (shared + AUTOCONVERTPCM), буфер доигрывается и все объекты сразу освобождаются
+	// (в простое нет открытых аудиохэндлов). Не-PCM WAV или ошибка инициализации (Windows 7) - запасной PlaySoundW.
+	std::mutex m_mtx;
+	std::condition_variable m_cv;
+	std::vector<char> m_pending;
+	bool m_hasPending = false;
+	bool m_quit = false;
+	std::atomic<uint64_t> m_gen{ 0 };
+	HANDLE m_wake = nullptr;
+	std::thread m_thread;
+	std::vector<char> m_fallbackWav; // живой буфер для асинхронного запасного PlaySoundW
 
 public:
+	struct PcmWav {
+		WAVEFORMATEX fmt{};
+		const char* data = nullptr;
+		size_t size = 0;
+	};
+
+	// Разобрать WAV (PCM 8/16/24/32 бит) из памяти для WASAPI; не PCM или битый - false.
+	static bool ParsePcm(const std::vector<char>& wav, PcmWav& out) {
+		out = {};
+		if (wav.size() < 12 || memcmp(wav.data(), "RIFF", 4) != 0 || memcmp(wav.data() + 8, "WAVE", 4) != 0) return false;
+		bool hasFmt = false;
+		size_t at = 12;
+		while (at + 8 <= wav.size()) {
+			DWORD size = 0;
+			memcpy(&size, wav.data() + at + 4, 4);
+			const size_t body = at + 8;
+			if (body + size > wav.size()) return false;
+			if (memcmp(wav.data() + at, "fmt ", 4) == 0 && size >= 16) {
+				memcpy(&out.fmt, wav.data() + body, 16);
+				out.fmt.cbSize = 0;
+				hasFmt = true;
+			}
+			else if (memcmp(wav.data() + at, "data", 4) == 0) {
+				if (!hasFmt || out.fmt.wFormatTag != WAVE_FORMAT_PCM || out.fmt.nChannels == 0 ||
+				    out.fmt.nSamplesPerSec == 0 || out.fmt.nBlockAlign == 0 ||
+				    (out.fmt.wBitsPerSample != 8 && out.fmt.wBitsPerSample != 16 &&
+				     out.fmt.wBitsPerSample != 24 && out.fmt.wBitsPerSample != 32))
+					return false;
+				out.data = wav.data() + body;
+				out.size = size - (size % out.fmt.nBlockAlign);
+				return out.size > 0;
+			}
+			at = body + size + (size & 1);
+		}
+		return false;
+	}
 	// Bluetooth-наушники, пока молчат, засыпают, и начало звука после паузы теряется; так же - звук удалённого рабочего
 	// стола. Щелчок переключения (40 мс) пропадал целиком, звук исправления (125 мс) - через RDP слышно, в наушниках - нет
 	// (форум, WinnyS, 12.10.2026; отчёт: звук запускался на каждое переключение). Тогда перед звуком - тишина, за неё
@@ -223,6 +278,160 @@ private:
 		return {};
 	}
 
+	void EnsureWorker() {
+		if (m_thread.joinable()) return;
+		if (!m_wake) m_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+		m_thread = std::thread([this] { WorkerLoop(); });
+	}
+
+	void PlayFallback(std::vector<char> wav) {
+		PlaySoundW(nullptr, nullptr, 0);
+		m_fallbackWav = std::move(wav);
+		if (!PlaySoundW((LPCWSTR)m_fallbackWav.data(), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT)) {
+			LOG_WARN("sound: PlaySoundW fallback failed (err={})", GetLastError());
+		}
+	}
+
+	// true - звук отыгран (или прерван / нет аудиоустройства), false - нужен запасной PlaySoundW.
+	bool PlayWasapi(const std::vector<char>& wav, uint64_t gen) {
+		PcmWav pcm;
+		if (!ParsePcm(wav, pcm)) return false;
+		using Microsoft::WRL::ComPtr;
+		ComPtr<IMMDeviceEnumerator> devices;
+		HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&devices));
+		if (FAILED(hr) || !devices) {
+			LOG_WARN("sound: WASAPI MMDeviceEnumerator failed (0x{:08x})", (unsigned)hr);
+			return false;
+		}
+		ComPtr<IMMDevice> device;
+		hr = devices->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+		if (hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) {
+			LOG_ANY("sound: WASAPI no default render endpoint");
+			return true;
+		}
+		if (FAILED(hr) || !device) {
+			LOG_WARN("sound: WASAPI GetDefaultAudioEndpoint failed (0x{:08x})", (unsigned)hr);
+			return false;
+		}
+		ComPtr<IAudioClient> client;
+		hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client);
+		if (FAILED(hr) || !client) {
+			LOG_WARN("sound: WASAPI Activate IAudioClient failed (0x{:08x})", (unsigned)hr);
+			return false;
+		}
+		constexpr DWORD kFlags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+		constexpr REFERENCE_TIME kBuf100Ms = 1000000;
+		hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, kFlags, kBuf100Ms, 0, &pcm.fmt, nullptr);
+		if (FAILED(hr)) {
+			LOG_WARN("sound: WASAPI Initialize failed (0x{:08x})", (unsigned)hr);
+			return false;
+		}
+		UINT32 bufferFrames = 0;
+		ComPtr<IAudioRenderClient> render;
+		if (FAILED(hr = client->GetBufferSize(&bufferFrames)) || bufferFrames == 0 ||
+		    FAILED(hr = client->GetService(IID_PPV_ARGS(&render))) || !render) {
+			LOG_WARN("sound: WASAPI GetBufferSize/GetService failed (0x{:08x})", (unsigned)hr);
+			return false;
+		}
+		REFERENCE_TIME period = 100000; // 10 мс по умолчанию
+		client->GetDevicePeriod(&period, nullptr);
+		const DWORD periodMs = (DWORD)std::clamp<LONGLONG>(period / 10000, 5, 50);
+
+		const size_t totalFrames = pcm.size / pcm.fmt.nBlockAlign;
+		const ULONGLONG durationMs = (ULONGLONG)totalFrames * 1000 / pcm.fmt.nSamplesPerSec;
+		const ULONGLONG deadline = GetTickCount64() + durationMs + 2000;
+		size_t written = 0;
+		bool started = false;
+		while (written < totalFrames && m_gen.load(std::memory_order_acquire) == gen) {
+			if (GetTickCount64() > deadline) {
+				LOG_WARN("sound: WASAPI write timeout");
+				break;
+			}
+			UINT32 padding = 0;
+			hr = client->GetCurrentPadding(&padding);
+			if (FAILED(hr)) {
+				LOG_WARN("sound: WASAPI GetCurrentPadding failed (0x{:08x})", (unsigned)hr);
+				break;
+			}
+			const UINT32 avail = bufferFrames > padding ? bufferFrames - padding : 0;
+			if (avail == 0) {
+				WaitForSingleObject(m_wake, periodMs);
+				continue;
+			}
+			const UINT32 chunk = (UINT32)(std::min<size_t>)(avail, totalFrames - written);
+			BYTE* dst = nullptr;
+			hr = render->GetBuffer(chunk, &dst);
+			if (FAILED(hr) || !dst) {
+				LOG_WARN("sound: WASAPI GetBuffer failed (0x{:08x})", (unsigned)hr);
+				break;
+			}
+			memcpy(dst, pcm.data + written * pcm.fmt.nBlockAlign, (size_t)chunk * pcm.fmt.nBlockAlign);
+			hr = render->ReleaseBuffer(chunk, 0);
+			if (FAILED(hr)) {
+				LOG_WARN("sound: WASAPI ReleaseBuffer failed (0x{:08x})", (unsigned)hr);
+				break;
+			}
+			written += chunk;
+			if (!started) {
+				hr = client->Start();
+				if (FAILED(hr)) {
+					LOG_WARN("sound: WASAPI Start failed (0x{:08x})", (unsigned)hr);
+					return false;
+				}
+				started = true;
+			}
+		}
+		if (started) {
+			while (m_gen.load(std::memory_order_acquire) == gen && GetTickCount64() <= deadline) {
+				UINT32 padding = 0;
+				if (FAILED(client->GetCurrentPadding(&padding))) break;
+				if (padding == 0) {
+					// Движок забрал последний кадр из буфера: даём один период устройства дойти до выхода/RDP.
+					WaitForSingleObject(m_wake, periodMs);
+					break;
+				}
+				WaitForSingleObject(m_wake, periodMs);
+			}
+			client->Stop();
+		}
+		return true;
+	}
+
+	void WorkerLoop() {
+		const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		for (;;) {
+			std::vector<char> wav;
+			uint64_t gen = 0;
+			{
+				std::unique_lock lock(m_mtx);
+				m_cv.wait(lock, [this] { return m_quit || m_hasPending; });
+				if (m_quit) break;
+				wav = std::move(m_pending);
+				m_hasPending = false;
+				gen = m_gen.load(std::memory_order_acquire);
+				if (m_wake) ResetEvent(m_wake);
+			}
+			if (m_gen.load(std::memory_order_acquire) != gen) continue;
+			if (!PlayWasapi(wav, gen) && m_gen.load(std::memory_order_acquire) == gen) {
+				PlayFallback(std::move(wav));
+			}
+		}
+		PlaySoundW(nullptr, nullptr, 0);
+		m_fallbackWav.clear();
+		if (SUCCEEDED(co)) CoUninitialize();
+	}
+
+	void StopPlayback() {
+		{
+			std::lock_guard lock(m_mtx);
+			m_gen.fetch_add(1, std::memory_order_acq_rel);
+			m_hasPending = false;
+			m_pending.clear();
+			if (m_wake) SetEvent(m_wake);
+		}
+		PlaySoundW(nullptr, nullptr, 0);
+	}
+
 	void Play(const std::wstring& path, int volume) {
 		volume = std::clamp(volume, 0, 100);
 		if (path.empty() || volume == 0) return;
@@ -237,7 +446,9 @@ private:
 			if (wav.empty()) return;
 			if (volume < 100 && !Scale(wav, volume)) {
 				LOG_ANY(L"sound: {} as is (not PCM 8/16 bit)", path);
-				PlaySoundW(path.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+				if (!PlaySoundW(path.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT)) {
+					LOG_WARN("sound: PlaySoundW file failed (err={})", GetLastError());
+				}
 				return;
 			}
 			if (slow) {
@@ -259,8 +470,16 @@ private:
 		else {
 			LOG_ANY(L"sound: {} at {}%", path, volume);
 		}
-		// Из памяти и не дожидаясь конца; следующий звук прерывает этот, буфер в кэше живёт дальше.
-		PlaySoundW((LPCWSTR)it->second.data(), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+		// Из памяти в отдельном рабочем потоке (WASAPI); следующий звук прерывает этот, буфер в кэше живёт дальше.
+		EnsureWorker();
+		{
+			std::lock_guard lock(m_mtx);
+			m_pending = it->second;
+			m_hasPending = true;
+			m_gen.fetch_add(1, std::memory_order_acq_rel);
+			if (m_wake) SetEvent(m_wake);
+		}
+		m_cv.notify_one();
 	}
 
 public:
@@ -295,10 +514,25 @@ public:
 		Play(Find({ L"fix" }), conf_get_unsafe()->sound_fix);
 	}
 
-	// Настройки перечитаны: файлы могли смениться. Звук из кэша сначала останавливается - он играет из его памяти.
+	// Настройки перечитаны: файлы могли смениться. Звук останавливается, кэш очищается.
 	void Reset() {
-		PlaySoundW(nullptr, nullptr, 0);
+		StopPlayback();
 		m_cache.clear();
 	}
-	~LayoutSound() { PlaySoundW(nullptr, nullptr, 0); }
+	~LayoutSound() {
+		m_gen.fetch_add(1, std::memory_order_acq_rel);
+		{
+			std::lock_guard lock(m_mtx);
+			m_quit = true;
+			m_hasPending = false;
+			m_pending.clear();
+		}
+		if (m_wake) SetEvent(m_wake);
+		m_cv.notify_one();
+		if (m_thread.joinable()) m_thread.join();
+		if (m_wake) {
+			CloseHandle(m_wake);
+			m_wake = nullptr;
+		}
+	}
 };

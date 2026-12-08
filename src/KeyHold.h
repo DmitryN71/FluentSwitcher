@@ -451,6 +451,24 @@ inline bool hasDigits = false;
 // "ЗИМА ВОЗМЕЗДИЯ").
 inline bool capsLock = false;
 inline std::atomic<bool> earlyDone = false; // рабочий поток: посреди этого слова решать больше нечего
+// Программный ввод (LLKHF_INJECTED): RustDesk / AnyDesk / экранная клавиатура печатают в человеческом темпе (десятки-сотни
+// мс между клавишами), а автозамена (AutoHotkey #Hotstring R, PhraseExpress) выстреливает слово пачкой за миллисекунды
+// (и у AHK своя метка dwExtraInfo 0xFFC3D440..0xFFC3D450). Первое пускаем в автопереключение, второе бракуем (1.6.7).
+inline ULONGLONG injectedAt = 0;
+inline int injectedFast = 0;
+inline bool injectedBack = false;
+inline bool IsAhkExtra(ULONG_PTR extra) {
+	return extra >= 0xFFC3D440u && extra <= 0xFFC3D450u;
+}
+inline bool NoteInjectedBurst(UINT vk, ULONG_PTR extra) {
+	const ULONGLONG t = now();
+	const bool fast = injectedAt != 0 && t - injectedAt <= 15;
+	injectedFast = fast ? injectedFast + 1 : 0;
+	const bool backBurst = fast && injectedBack && vk != VK_BACK;
+	injectedAt = t;
+	injectedBack = (vk == VK_BACK);
+	return IsAhkExtra(extra) || backBurst || injectedFast >= 2;
+}
 // Слово - число с клавишами . и , между цифрами ("1ю5ю3" в русской раскладке - 1.5.3; AutoSwitch::NumberFix), можно с
 // буквами впереди ("м1ю5ю4" - v1.5.4, "пю1ю2" - п.1.2; какие буквы годятся - решает движок): 0 - ещё ничего, 1 - цифры,
 // 2 - такая клавиша после цифр, 3 - буквы впереди (и минус), 4 - такая клавиша после них, 5 - дефис между числами, -1 -
@@ -531,13 +549,15 @@ inline bool HyphenKey(UINT vk, bool shift) {
 // Нажатие, которое движок получает как набор (не пробел). true - в слово добавилась буква. repeat - автоповтор
 // зажатой клавиши: так слова не набирают ("ааааа", W в игре), слово - не наш случай (не считать буквы автоповтора, а
 // с ними и придерживать пробел после них). altGr - сочетание с Ctrl и Alt сразу: так набирают буквы с AltGr.
-// injected - нажатие от другой программы (AutoHotkey #Hotstring R и др.): её набор не придерживать и не переключать.
-inline bool Track(UINT vk, bool shift, bool caps, bool command, bool repeat = false, bool altGr = false, bool injected = false) {
+// injected - нажатие от другой программы: пачку автозамены (AutoHotkey #Hotstring R, PhraseExpress) не придерживать и не
+// переключать, а человеческий набор (RustDesk, AnyDesk, экранная клавиатура) - обычный набор (1.6.7).
+inline bool Track(UINT vk, bool shift, bool caps, bool command, bool repeat = false, bool altGr = false,
+                  bool injected = false, ULONG_PTR extra = 0) {
 	if (CHotKey::IsKnownMods(vk)) {
 		if (CHotKey::Normalize(vk) != VK_SHIFT) freshMod = true;
 		return false; // сам Shift (Ctrl...) - не буква и не помеха
 	}
-	if (injected) {
+	if (injected && NoteInjectedBurst(vk, extra)) {
 		broken = true;
 		number = -1;
 		return false;

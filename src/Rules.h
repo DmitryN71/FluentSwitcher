@@ -120,6 +120,7 @@ using Words = std::unordered_set<std::wstring>;
 struct Lists {
 	Words shortEn, shortRu;     // short_en, short_ru
 	Words keepEn, keepRu;       // keep_en, keep_ru
+	Words exceptEn, exceptRu;   // except_en, except_ru: глобальные "Не переключать" поверх словарей Windows
 	Words dottedRu;             // dotted_ru
 	Words alnumEn;              // встроенные с цифрами
 	Words slashedEn, slashedRu; // встроенные через косую черту

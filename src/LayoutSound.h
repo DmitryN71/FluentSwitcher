@@ -336,6 +336,9 @@ private:
 		REFERENCE_TIME period = 100000; // 10 мс по умолчанию
 		client->GetDevicePeriod(&period, nullptr);
 		const DWORD periodMs = (DWORD)std::clamp<LONGLONG>(period / 10000, 5, 50);
+		REFERENCE_TIME latency = 0;
+		client->GetStreamLatency(&latency);
+		const DWORD drainMs = (DWORD)(std::max<LONGLONG>)(periodMs, std::clamp<LONGLONG>(latency / 10000, 15, 100));
 
 		const size_t totalFrames = pcm.size / pcm.fmt.nBlockAlign;
 		const ULONGLONG durationMs = (ULONGLONG)totalFrames * 1000 / pcm.fmt.nSamplesPerSec;
@@ -386,8 +389,8 @@ private:
 				UINT32 padding = 0;
 				if (FAILED(client->GetCurrentPadding(&padding))) break;
 				if (padding == 0) {
-					// Движок забрал последний кадр из буфера: даём один период устройства дойти до выхода/RDP.
-					WaitForSingleObject(m_wake, periodMs);
+					// Движок забрал последний кадр из буфера: даём ему дойти до выхода (с учётом задержки потока).
+					WaitForSingleObject(m_wake, drainMs);
 					break;
 				}
 				WaitForSingleObject(m_wake, periodMs);
@@ -453,8 +456,9 @@ private:
 			}
 			if (slow) {
 				if (Remote(slow)) Soften(wav);
-				const int tail = Remote(slow) ? 0 : kTailMs; // через удалённый стол конец не терялся
-				if (auto padded = WithSilence(wav, wake, tail); (wake > 0 || tail > 0) && !padded.empty())
+				// Тишина после звука нужна и для Bluetooth, и для RDP с прямым WASAPI: иначе короткий 40 мс
+				// switch.wav обрубается client->Stop() раньше, чем rdpsnd отправит пакет (Владимир, 09.12.2026).
+				if (auto padded = WithSilence(wav, wake, kTailMs); (wake > 0 || kTailMs > 0) && !padded.empty())
 					wav = std::move(padded);
 			}
 			it = m_cache.emplace(key, std::move(wav)).first;
@@ -462,7 +466,7 @@ private:
 		// Пояснения - строками в самом вызове: в отчёте для разработчика (безопасный журнал) собранные на ходу строки
 		// скрываются (ревью 18.10.2026).
 		if (slow && Remote(slow)) {
-			LOG_ANY(L"sound: {} at {}%, {} ms of silence first ({}), softened", path, volume, wake, slow);
+			LOG_ANY(L"sound: {} at {}%, {} ms of silence first ({}), {} ms after, softened", path, volume, wake, slow, kTailMs);
 		}
 		else if (slow) {
 			LOG_ANY(L"sound: {} at {}%, {} ms of silence first ({}), {} ms after", path, volume, wake, slow, kTailMs);

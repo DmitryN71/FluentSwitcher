@@ -15,9 +15,10 @@ namespace {
 int QuitRunningCopy() {
 	std::wstring self;
 	IFS_LOG(PathUtils::GetPath_exe_noLower(self));
+	self = FinalPath::Resolve(self);
 	std::vector<HANDLE> waits;
 	auto ours = [&](DWORD pid) {
-		return pid != GetCurrentProcessId() && StrUtils::IsEqualCI(ProcessPath(pid).c_str(), self.c_str());
+		return pid != GetCurrentProcessId() && FinalPath::Same(ProcessPath(pid), self);
 	};
 	auto wait_for = [&](DWORD pid) {
 		if (HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid)) waits.push_back(h);
@@ -46,11 +47,12 @@ int QuitRunningCopy() {
 bool RunningCopy() {
 	std::wstring self;
 	IFS_LOG(PathUtils::GetPath_exe_noLower(self));
+	self = FinalPath::Resolve(self);
 	HWND engine = nullptr;
 	while ((engine = FindWindowExW(HWND_MESSAGE, engine, L"SimpleSwitcher_Timer_001", nullptr)) != nullptr) {
 		DWORD pid = 0;
 		GetWindowThreadProcessId(engine, &pid);
-		if (pid != GetCurrentProcessId() && StrUtils::IsEqualCI(ProcessPath(pid).c_str(), self.c_str())) return true;
+		if (pid != GetCurrentProcessId() && FinalPath::Same(ProcessPath(pid), self)) return true;
 	}
 	return false;
 }

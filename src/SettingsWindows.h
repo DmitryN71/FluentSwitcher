@@ -1,5 +1,7 @@
 #pragma once
 
+#include "FinalPath.h"
+
 // Окна настроек этого же exe (FluentSwitcher.exe --settings - свой процесс): их ищут --quit (WinMain.cpp) и "Выход" в
 // трее (TrayIcon.h).
 namespace SettingsWindows {
@@ -20,13 +22,14 @@ inline std::wstring ProcessPath(DWORD pid) {
 inline void CloseAll(std::vector<DWORD>* pids = nullptr) {
 	std::wstring self;
 	IFS_LOG(PathUtils::GetPath_exe_noLower(self));
+	self = FinalPath::Resolve(self);
 	std::function<void(HWND)> close = [&](HWND window) {
 		wchar_t title[64] = {};
 		GetWindowTextW(window, title, (int)std::size(title));
 		DWORD pid = 0;
 		GetWindowThreadProcessId(window, &pid);
 		if (wcscmp(title, L"FluentSwitcher") == 0 && IsWindowVisible(window) && pid != GetCurrentProcessId() &&
-			StrUtils::IsEqualCI(ProcessPath(pid).c_str(), self.c_str())) {
+			FinalPath::Same(ProcessPath(pid), self)) {
 			if (pids) pids->push_back(pid);
 			PostMessageW(window, WM_CLOSE, 0, 0);
 		}

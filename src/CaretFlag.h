@@ -48,8 +48,10 @@ class CaretProbe {
 public:
 	struct Request {
 		uint64_t seq = 0;
+		HWND fg = nullptr;
 		HWND focus = nullptr;
 		DWORD pid = 0;
+		DWORD focusPid = 0;
 		bool uiaFirst = false;
 		bool browser = false;  // сначала проверить, что в фокусе поле ввода
 		bool system = false;   // у браузера есть системная каретка (Firefox) - вот она:
@@ -65,6 +67,8 @@ public:
 		int type = 0;       // браузер: тип элемента в фокусе (UI Automation) и его состояние (MSAA)
 		DWORD state = 0;
 		std::string detail; // браузер: что нашли - для журнала
+		bool browser = false; // браузер или встроенный WebView2, обнаруженный по UI Automation
+		DWORD elPid = 0;      // PID процесса элемента в фокусе (WebView2: msedgewebview2.exe)
 	};
 
 	void Start(HWND notify) {
@@ -136,8 +140,21 @@ private:
 				else if (!req.uiaFirst && Msaa(req.focus, rc)) {
 					res = { req.seq, true, rc, "msaa" };
 				}
-				else if (uia && Uia(uia, req.pid, rc)) {
-					res = { req.seq, true, rc, "uia" };
+				else if (uia) {
+					DWORD elPid = 0;
+					HWND elHwnd = nullptr;
+					if (ResolveFocus(uia, req, focused, elPid, &elHwnd)) {
+						if (Chromium(focused)) {
+							res = BrowserCaret(uia, req, focused, elPid, elHwnd);
+						}
+						else if (UiaCaret(focused, rc, false, uia)) {
+							res = { req.seq, true, rc, "uia" };
+							res.elPid = elPid;
+						}
+					}
+					if (!res.ok && !res.browser && req.uiaFirst && !req.uiaOnly && Msaa(req.focus, rc)) {
+						res = { req.seq, true, rc, "msaa" };
+					}
 				}
 				else if (req.uiaFirst && !req.uiaOnly && Msaa(req.focus, rc)) {
 					res = { req.seq, true, rc, "msaa" };
@@ -154,11 +171,13 @@ private:
 	}
 
 	// Браузер: каретка, если в фокусе поле ввода, и она в нём и в видимой части страницы; detail - для журнала.
-	static Result BrowserCaret(IUIAutomation* uia, const Request& req) {
-		Result res{ .seq = req.seq };
+	static Result BrowserCaret(IUIAutomation* uia, const Request& req, CComPtr<IUIAutomationElement> preEl = nullptr,
+	                           DWORD prePid = 0, HWND preHwnd = nullptr) {
+		Result res{ .seq = req.seq, .browser = true, .elPid = prePid };
 		RECT rc{};
-		CComPtr<IUIAutomationElement> el;
-		int editable = uia ? Editable(uia, req, res.type, res.state, el) : -1;
+		CComPtr<IUIAutomationElement> el = preEl;
+		HWND elHwnd = preHwnd;
+		int editable = uia ? Editable(uia, req, res.type, res.state, el, &res.elPid, &elHwnd) : -1;
 		// Редактор на странице в Firefox (contenteditable - группа без значения): поле, если у него системная каретка -
 		// Firefox заводит её только там, где можно печатать (и в тексте страницы при F7, но страница - Document "только
 		// для чтения").
@@ -184,7 +203,7 @@ private:
 		const char* how = nullptr;
 		if (blind) {
 			rc = req.systemRc;
-			res = { req.seq, true, rc, "caret, no accessibility", res.type, res.state };
+			res = { req.seq, true, rc, "caret, no accessibility", res.type, res.state, {}, true, res.elPid };
 		}
 		else if (editable != 1) {
 			res.how = editable == 0 ? "not a text field" : "no focus";
@@ -196,6 +215,9 @@ private:
 		else if (Msaa(req.focus, rc)) {
 			how = listBox ? "msaa, the box of the list" : "msaa";
 		}
+		else if (elHwnd && elHwnd != req.focus && Msaa(elHwnd, rc)) {
+			how = "msaa";
+		}
 		else if (UiaCaret(el, rc, true, uia)) {
 			how = "uia";
 		}
@@ -203,11 +225,11 @@ private:
 			res.how = "text field, no caret";
 		}
 		if (how) {
-			if (Inside(uia, el, rc)) res = { req.seq, true, rc, how, res.type, res.state };
+			if (Inside(uia, el, rc)) res = { req.seq, true, rc, how, res.type, res.state, {}, true, res.elPid };
 			// Поле поиска на домашней странице Firefox - кнопка с нарисованной кареткой: набор Firefox отдаёт адресной
 			// строке, а системную каретку ставит в то поле на странице. Фокус в адресной строке, своя каретка Firefox - не
 			// в ней: это оно (в адресной строке, куда щёлкнули, каретка всегда внутри).
-			else if (req.system && Handoff(el)) res = { req.seq, true, rc, "caret (search on the page)", res.type, res.state };
+			else if (req.system && Handoff(el)) res = { req.seq, true, rc, "caret (search on the page)", res.type, res.state, {}, true, res.elPid };
 			else res.how = "caret outside the field or the page";
 		}
 		// Что браузер считает фокусом и где каретка - в журнал (по нему видно, почему флажок есть или нет).
@@ -325,12 +347,68 @@ private:
 		return ok;
 	}
 
-	static bool Uia(IUIAutomation* uia, DWORD pid, RECT& rc, bool editable = false) {
-		CComPtr<IUIAutomationElement> el;
-		if (FAILED(uia->GetFocusedElement(&el)) || !el) return false;
+	// Элемент UI Automation относится к окну req.fg: тот же процесс, процесс дочернего окна в фокусе
+	// (WebView2 / UWP), либо один из предков в дереве UIA принадлежит req.fg или req.pid (WebView2
+	// в режиме Composition Hosting, где элемент живет в msedgewebview2.exe - GitHub #10).
+	static bool BelongsToRequest(IUIAutomation* uia, IUIAutomationElement* el, const Request& req,
+	                             DWORD& outPid, HWND* outHwnd = nullptr) {
 		int elPid = 0;
-		if (FAILED(el->get_CurrentProcessId(&elPid)) || (DWORD)elPid != pid) return false;
-		return UiaCaret(el, rc, editable, uia);
+		if (!el || FAILED(el->get_CurrentProcessId(&elPid))) return false;
+		outPid = (DWORD)elPid;
+		if (outPid == req.pid || (req.focusPid && outPid == req.focusPid)) return true;
+		if (!req.fg) return false;
+		auto inFg = [&](HWND h) {
+			return h && (h == req.fg || GetAncestor(h, GA_ROOT) == req.fg);
+		};
+		UIA_HWND raw = nullptr;
+		if (SUCCEEDED(el->get_CurrentNativeWindowHandle(&raw)) && raw) {
+			HWND h = (HWND)raw;
+			if (inFg(h)) {
+				if (outHwnd) *outHwnd = h;
+				return true;
+			}
+		}
+		CComPtr<IUIAutomationTreeWalker> walker;
+		if (!uia || FAILED(uia->get_ControlViewWalker(&walker)) || !walker) return false;
+		const HWND desktop = GetDesktopWindow();
+		CComPtr<IUIAutomationElement> cur = el;
+		HWND foundHwnd = nullptr;
+		for (int depth = 0; depth < 40 && cur; depth++) {
+			CComPtr<IUIAutomationElement> parent;
+			if (FAILED(walker->GetParentElement(cur, &parent)) || !parent) break;
+			cur = parent;
+			UIA_HWND ph = nullptr;
+			if (SUCCEEDED(cur->get_CurrentNativeWindowHandle(&ph)) && ph) {
+				HWND h = (HWND)ph;
+				if (h == desktop) break;
+				if (inFg(h)) {
+					if (outHwnd) *outHwnd = foundHwnd ? foundHwnd : h;
+					return true;
+				}
+				if (!foundHwnd) foundHwnd = h;
+			}
+			int ancPid = 0;
+			if (SUCCEEDED(cur->get_CurrentProcessId(&ancPid)) && (DWORD)ancPid == req.pid) {
+				if (ph && !inFg((HWND)ph)) return false;
+				if (outHwnd && foundHwnd && inFg(foundHwnd)) *outHwnd = foundHwnd;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	static bool ResolveFocus(IUIAutomation* uia, const Request& req, CComPtr<IUIAutomationElement>& el,
+	                         DWORD& outPid, HWND* outHwnd = nullptr) {
+		if (!uia || FAILED(uia->GetFocusedElement(&el)) || !el) return false;
+		// WhatsApp (WinUI 3 со страницей Chromium внутри): Windows называет фокусом рамку - мост WinUI или окно
+		// Chrome_WidgetWin_0, не в фокусе и без размеров, - а поле ввода на странице есть в дереве самого окна.
+		if (CComPtr<IUIAutomationElement> inner = FocusInWindow(uia, req.focus, el)) {
+			el = inner;
+			int innerPid = 0;
+			if (SUCCEEDED(el->get_CurrentProcessId(&innerPid))) outPid = (DWORD)innerPid;
+			return true;
+		}
+		return BelongsToRequest(uia, el, req, outPid, outHwnd);
 	}
 
 	// Браузер: в фокусе поле ввода? 1 - да, 0 - нет (текст страницы, ссылка, кнопка, список), -1 - фокус не в этой
@@ -338,17 +416,13 @@ private:
 	// (редактор на странице - contenteditable, тело письма в eM Client; в Firefox решает его системная каретка, в
 	// Chromium - да: BrowserCaret). Текст страницы и поля "только для чтения" - с состоянием MSAA
 	// STATE_SYSTEM_READONLY (так их отличают и программы чтения с экрана) или ValuePattern.IsReadOnly.
-	static int Editable(IUIAutomation* uia, const Request& req, int& type, DWORD& state, CComPtr<IUIAutomationElement>& el) {
-		if (FAILED(uia->GetFocusedElement(&el)) || !el) return -1;
-		int elPid = 0;
-		if (FAILED(el->get_CurrentProcessId(&elPid))) return -1;
-		// WhatsApp (WinUI 3 со страницей Chromium внутри): Windows называет фокусом рамку - мост WinUI или окно
-		// Chrome_WidgetWin_0, не в фокусе и без размеров, - а поле ввода на странице есть в дереве самого окна.
-		if (CComPtr<IUIAutomationElement> inner = FocusInWindow(uia, req.focus, el)) {
-			el = inner;
+	static int Editable(IUIAutomation* uia, const Request& req, int& type, DWORD& state,
+	                    CComPtr<IUIAutomationElement>& el, DWORD* outPid = nullptr, HWND* outHwnd = nullptr) {
+		if (!el) {
+			DWORD elPid = 0;
+			if (!ResolveFocus(uia, req, el, elPid, outHwnd)) return -1;
+			if (outPid) *outPid = elPid;
 		}
-		else if ((DWORD)elPid != req.pid)
-			return -1;
 		CONTROLTYPEID ct = 0;
 		el->get_CurrentControlType(&ct);
 		type = ct;
@@ -742,6 +816,7 @@ public:
 	void Refresh() {
 		m_imgKey.clear();
 		m_excludedPid = 0; // список "Не работать в приложениях" мог смениться
+		m_excludedPid2 = 0;
 		m_report.clear();
 		{
 			auto cfg = conf_get_unsafe();
@@ -773,7 +848,9 @@ private:
 	HWINEVENTHOOK m_hookSys = nullptr;
 	HWINEVENTHOOK m_hookFocus = nullptr;
 	std::vector<HWINEVENTHOOK> m_procHooks;
-	DWORD m_hookedPid = 0;
+	DWORD m_hookedPid1 = 0;
+	DWORD m_hookedPid2 = 0;
+	HWND m_hookedFg = nullptr;
 	CaretProbe m_probe;
 	uint64_t m_seq = 0;
 	HWND m_askedFg = nullptr;
@@ -795,17 +872,27 @@ private:
 	// (GetFocusedWndInfo), не окна впереди - у приложений из Магазина (Калькулятор) впереди рамка ApplicationFrameHost.exe,
 	// а пишут в окно самого приложения. Ответ - на процесс, до смены настроек (Refresh).
 	DWORD m_excludedPid = 0;
+	DWORD m_excludedPid2 = 0;
 	HWND m_excludedFg = nullptr; // окно впереди, для которого спрашивали (Where)
 	bool m_excluded = false;
 	std::wstring m_excludedName; // имя exe этого процесса - и для журнала
-	bool Excluded(DWORD pid) {
-		if (pid != m_excludedPid) {
-			m_excludedPid = pid;
-			std::wstring path, name;
+	bool Excluded(DWORD pid1, DWORD pid2 = 0) {
+		if (pid1 != m_excludedPid || pid2 != m_excludedPid2) {
+			m_excludedPid = pid1;
+			m_excludedPid2 = pid2;
 			auto cfg = conf_get_unsafe();
-			m_excluded = Utils::GetProcLowerNameByPid(pid, path, name) == TStatus::SW_ERR_SUCCESS && !name.empty() &&
-				(cfg->disableInPrograms.contains(name) || cfg->disableInPrograms.contains(path) || RemoteDesktop::IsClient(name));
-			m_excludedName = name.empty() ? L"?" : name;
+			auto check = [&](DWORD p, std::wstring& outName) {
+				if (!p) return false;
+				std::wstring path, name;
+				if (Utils::GetProcLowerNameByPid(p, path, name) != TStatus::SW_ERR_SUCCESS || name.empty()) return false;
+				outName = name;
+				return cfg->disableInPrograms.contains(name) || cfg->disableInPrograms.contains(path) || RemoteDesktop::IsClient(name);
+			};
+			std::wstring name1, name2;
+			const bool ex1 = check(pid1, name1);
+			const bool ex2 = (pid2 && pid2 != pid1) ? check(pid2, name2) : false;
+			m_excluded = ex1 || ex2;
+			m_excludedName = ex2 && !ex1 ? name2 : (!name1.empty() ? name1 : (!name2.empty() ? name2 : L"?"));
 		}
 		return m_excluded;
 	}
@@ -870,22 +957,30 @@ private:
 	void Unhook() {
 		for (auto h : { m_hookSys, m_hookFocus }) if (h) UnhookWinEvent(h);
 		m_hookSys = m_hookFocus = nullptr;
-		HookProcess(0);
+		m_hookedFg = nullptr;
+		HookProcess(0, 0);
 	}
 
-	// События движения каретки - только от программы на переднем плане: события всех программ сразу -
-	// лишняя работа (браузеры шлют их сотнями).
-	void HookProcess(DWORD pid) {
+	// События движения каретки - только от программы на переднем плане (и ее дочернего процесса, например
+	// msedgewebview2.exe в WebView2): события всех программ сразу - лишняя работа (браузеры шлют их сотнями).
+	void HookProcess(DWORD pid1, DWORD pid2 = 0) {
+		if (pid2 == pid1) pid2 = 0;
+		if (pid1 == m_hookedPid1 && pid2 == m_hookedPid2) return;
 		for (auto h : m_procHooks) UnhookWinEvent(h);
 		m_procHooks.clear();
-		m_hookedPid = pid;
-		if (!pid) return;
+		m_hookedPid1 = pid1;
+		m_hookedPid2 = pid2;
 		auto flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-		for (auto [from, to] : { std::pair{ EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE },
-								 std::pair{ EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE },
-								 std::pair{ EVENT_OBJECT_TEXTSELECTIONCHANGED, EVENT_OBJECT_TEXTSELECTIONCHANGED } }) {
-			if (auto h = SetWinEventHook(from, to, nullptr, OnEvent, pid, 0, flags)) m_procHooks.push_back(h);
-		}
+		auto add = [&](DWORD p) {
+			if (!p) return;
+			for (auto [from, to] : { std::pair{ EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE },
+									 std::pair{ EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE },
+									 std::pair{ EVENT_OBJECT_TEXTSELECTIONCHANGED, EVENT_OBJECT_TEXTSELECTIONCHANGED } }) {
+				if (auto h = SetWinEventHook(from, to, nullptr, OnEvent, p, 0, flags)) m_procHooks.push_back(h);
+			}
+		};
+		add(pid1);
+		add(pid2);
 	}
 
 	static void CALLBACK OnEvent(HWINEVENTHOOK, DWORD event, HWND, LONG idObject, LONG, DWORD, DWORD) {
@@ -1081,10 +1176,21 @@ private:
 
 		DWORD pid = 0;
 		DWORD tid = GetWindowThreadProcessId(fg, &pid);
-		if (pid != m_hookedPid) HookProcess(pid);
 		const auto focused = Utils::GetFocusedWndInfo();
+		// У WebView2 (Teams, Copilot) и UWP окно в фокусе принадлежит дочернему процессу (msedgewebview2.exe /
+		// приложение Магазина), отличному от главного окна fg (GitHub #10).
+		const bool focusInFg = focused.hwnd_top && (focused.hwnd_top == fg || GetAncestor(focused.hwnd_top, GA_ROOT) == fg);
+		const DWORD focusTid = focusInFg && focused.threadid_top ? focused.threadid_top : tid;
+		const DWORD focusPid = focusInFg && focused.pid_top ? focused.pid_top : pid;
+		if (fg != m_hookedFg) {
+			m_hookedFg = fg;
+			HookProcess(pid, focusPid);
+		}
+		else if (focusPid != pid && focusPid != m_hookedPid2) {
+			HookProcess(pid, focusPid);
+		}
 		m_excludedFg = fg;
-		if (Excluded(focused.pid_top ? focused.pid_top : pid))
+		if (Excluded(focused.pid_top ? focused.pid_top : pid, pid))
 			return HideBecause("an app of \"Don't work in apps\" or a remote desktop", fg);
 		if (const char* full = IsFullscreen(fg)) return HideBecause(full, fg);
 
@@ -1097,14 +1203,16 @@ private:
 		if (mode == 2 && GetTickCount64() > m_showUntil) return HideBecause("for a moment: the time is over", fg);
 
 		GUITHREADINFO gti = { sizeof(gti) };
-		if (!GetGUIThreadInfo(tid, &gti)) return HideBecause("no thread info (GetGUIThreadInfo)", fg);
+		if (!GetGUIThreadInfo(focusTid, &gti) && (focusTid == tid || !GetGUIThreadInfo(tid, &gti)))
+			return HideBecause("no thread info (GetGUIThreadInfo)", fg);
 		if (gti.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE | GUI_INMOVESIZE))
 			return HideBecause("a menu is open or the window is being moved", fg);
 
 		if (!std::exchange(m_retrying, false)) m_retry = 0;
 		RECT caret{};
-		const bool uiaFirst = UiaFirst(fg, gti.hwndFocus);
-		const bool browser = Browser(fg, gti.hwndFocus);
+		HWND focus = gti.hwndFocus ? gti.hwndFocus : (focusInFg ? focused.hwnd_top : fg);
+		const bool uiaFirst = UiaFirst(fg, focus);
+		const bool browser = Browser(fg, focus);
 		const bool qt = !browser && Qt(fg);
 		const bool system = !uiaFirst && SystemCaret(gti, caret);
 		if (system && !browser && !qt) {
@@ -1117,21 +1225,23 @@ private:
 			return Place(fg, caret, "caret, moved after the click");
 		}
 		// Остальное - в потоке CaretProbe; пока ждём, флажок остаётся, только если окно то же.
-		HWND focus = gti.hwndFocus ? gti.hwndFocus : fg;
 		if (!eventDriven && !browser && !qt && focus == m_noCaretFocus) return HideBecause("no caret in this window, found before", fg);
 		if (fg != m_shownFg) Hide();
 		m_askedFg = fg;
 		m_askedFocus = focus;
 		m_askedBrowser = browser;
 		m_askedQt = qt;
-		m_probe.Ask({ ++m_seq, focus, pid, uiaFirst, browser, system, caret, UiaOnly(fg), qt });
+		m_probe.Ask({ ++m_seq, fg, focus, pid, focusPid, uiaFirst, browser, system, caret, UiaOnly(fg), qt });
 	}
 
 	void OnProbe() {
 		auto res = m_probe.Take();
 		if (res.seq != m_seq || GetForegroundWindow() != m_askedFg) return; // устарел
-		m_noCaretFocus = res.ok || m_askedBrowser || m_askedQt ? nullptr : m_askedFocus;
-		if (m_askedBrowser && res.detail != m_lastDetail) {
+		const bool browser = m_askedBrowser || res.browser;
+		if (res.elPid && m_askedFg == m_hookedFg && res.elPid != m_hookedPid1 && res.elPid != m_hookedPid2)
+			HookProcess(m_hookedPid1, res.elPid);
+		m_noCaretFocus = res.ok || browser || m_askedQt ? nullptr : m_askedFocus;
+		if (browser && res.detail != m_lastDetail) {
 			LOG_ANY("caret flag: {}", LogPlain(res.detail));
 			m_lastDetail = res.detail;
 		}
@@ -1140,10 +1250,10 @@ private:
 			// Браузер: и что он сказал о фокусе - строка выше бывает только при смене и в отчёт, начатый позже, не попадала
 			// (Firefox 158, отчёт 19.10.2026: "not a text field" - и ничего о поле).
 			if (Reporting())
-				Report(std::string("hidden - ") + why + Where(m_askedFg), m_askedBrowser ? " | " + res.detail : std::string());
+				Report(std::string("hidden - ") + why + Where(m_askedFg), browser ? " | " + res.detail : std::string());
 			// Браузер: поле могло ещё ехать на место (открывается с анимацией), а Chromium - только включать
 			// специальные возможности. Ещё две попытки.
-			if (m_askedBrowser && m_retry < 2) {
+			if (browser && m_retry < 2) {
 				m_retry++;
 				m_retrying = true;
 				EventPoke(m_retry == 1 ? 200 : 600);

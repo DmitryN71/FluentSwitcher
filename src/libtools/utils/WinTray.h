@@ -109,6 +109,7 @@ private:
 				}
 			}
 			else if (lParam == NIN_BALLOONUSERCLICK) {
+				LOG_ANY("tray: balloon clicked (handler {})", (bool)Inst->balloon_click);
 				if (Inst->balloon_click) {
 					Inst->balloon_click();
 				}
@@ -234,6 +235,10 @@ public:
 	WinTray() {
 		Inst = this;
 		hwnd = WinUtils::CreateMsgWin(L"SimpleSwitcher_Tray_001", WindowProc);
+		// При запуске от имени администратора Windows (UIPI) иначе может отбросить сообщения значка/уведомления.
+		if (hwnd) {
+			ChangeWindowMessageFilterEx(hwnd, WM_TRAYICON, MSGFLT_ALLOW, nullptr);
+		}
 		//hwnd = CreateWindowEx(0, CLASS_NAME, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 		//UpdateWindow(hwnd);
 		nid.cbSize = sizeof(NOTIFYICONDATA);

@@ -4,6 +4,8 @@
 
 #include <shellapi.h>
 
+#include "../../src/FinalPath.h"
+
 namespace
 {
 LRESULT Send(HWND engine, const wchar_t* name, WPARAM wParam, bool* answered)
@@ -21,16 +23,16 @@ bool Command(HWND engine, const wchar_t* name, WPARAM wParam = 0)
     return Send(engine, name, wParam, &answered) == 1 && answered;
 }
 
-wxString ProcessPath(DWORD pid)
+std::wstring ProcessPath(DWORD pid)
 {
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!process)
-        return wxString();
+        return {};
     wchar_t path[MAX_PATH * 2] = {};
     DWORD size = (DWORD)(sizeof(path) / sizeof(path[0]));
     const bool ok = QueryFullProcessImageNameW(process, 0, path, &size) != FALSE;
     CloseHandle(process);
-    return ok ? wxString(path, size) : wxString();
+    return ok ? std::wstring(path, size) : std::wstring();
 }
 }
 
@@ -39,15 +41,15 @@ namespace Engine
 HWND Find(const wxString& folder, unsigned long pid)
 {
     // FluentSwitcher.exe, or SimpleSwitcher.exe as it was called before 7.0.6 test18.
-    const wxString want = wxFileName(folder, "FluentSwitcher.exe").GetFullPath();
-    const wxString old = wxFileName(folder, "SimpleSwitcher.exe").GetFullPath();
+    const std::wstring want = FinalPath::Resolve(wxFileName(folder, "FluentSwitcher.exe").GetFullPath().ToStdWstring());
+    const std::wstring old = FinalPath::Resolve(wxFileName(folder, "SimpleSwitcher.exe").GetFullPath().ToStdWstring());
     HWND window = nullptr;
     while ((window = FindWindowExW(HWND_MESSAGE, window, L"SimpleSwitcher_Timer_001", nullptr)) != nullptr)
     {
         DWORD owner = 0;
         GetWindowThreadProcessId(window, &owner);
-        const wxString path = pid ? wxString() : ProcessPath(owner);
-        if (pid ? owner == pid : path.IsSameAs(want, false) || path.IsSameAs(old, false))
+        const std::wstring path = pid ? std::wstring() : ProcessPath(owner);
+        if (pid ? owner == pid : FinalPath::Same(path, want) || FinalPath::Same(path, old))
             return window;
     }
     return nullptr;

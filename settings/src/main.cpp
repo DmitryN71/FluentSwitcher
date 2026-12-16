@@ -20,6 +20,8 @@
 
 #include <dwmapi.h>
 
+#include "../../src/FinalPath.h"
+
 namespace
 {
 // The settings window of the same exe that is open already, if any.
@@ -27,9 +29,9 @@ HWND OpenWindow()
 {
     struct Search
     {
-        wxString exe;
+        std::wstring exe;
         HWND found = nullptr;
-    } search{ wxStandardPaths::Get().GetExecutablePath() };
+    } search{ FinalPath::Resolve(wxStandardPaths::Get().GetExecutablePath().ToStdWstring()) };
     EnumWindows([](HWND window, LPARAM param) -> BOOL {
         Search* s = reinterpret_cast<Search*>(param);
         wchar_t title[64] = {};
@@ -43,7 +45,7 @@ HWND OpenWindow()
             return TRUE;
         wchar_t path[MAX_PATH * 2] = {};
         DWORD size = MAX_PATH * 2;
-        const bool same = QueryFullProcessImageNameW(process, 0, path, &size) && s->exe.IsSameAs(path, false);
+        const bool same = QueryFullProcessImageNameW(process, 0, path, &size) && FinalPath::Same(std::wstring(path, size), s->exe);
         CloseHandle(process);
         if (same && pid != GetCurrentProcessId())
         {
@@ -68,7 +70,7 @@ void CloseWindowsOf(unsigned long pid)
     const std::wstring otherPath = pathOf(other), ownPath = pathOf(GetCurrentProcess());
     if (other)
         CloseHandle(other);
-    if (otherPath.empty() || _wcsicmp(otherPath.c_str(), ownPath.c_str()) != 0)
+    if (!FinalPath::Same(otherPath, ownPath))
         return;
     EnumWindows([](HWND window, LPARAM param) -> BOOL {
         DWORD owner = 0;

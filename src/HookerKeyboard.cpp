@@ -536,12 +536,21 @@ LRESULT CALLBACK Hooker::HookerKeyboard::LowLevelKeyboardProc(
 	}
 
 	// CapsLock выключен в настройках (capslock_off): нажатие руками до Windows не доходит, ПРОПИСНЫЕ не включаются; хук
-	// его уже учёл - сочетания с ним работают. Отправленное программами (наше "Нажать CapsLock", скрипты) - проходит, кроме
+	// его уже учел - сочетания с ним работают. Отправленное программами (наше "Нажать CapsLock", скрипты) - проходит, кроме
 	// нажатого руками и придержанного на время проверки слова (KeyHold: возвращается отправленным).
+	// Если CapsLock все же включился мимо хука (UAC, экран блокировки, окно от администратора, RDP) или через "Нажать CapsLock",
+	// обычное нажатие CapsLock и его парное отпускание пропускаются, чтобы его всегда можно было погасить.
 	if (const auto* k = (KBDLLHOOKSTRUCT*)lParam; k->vkCode == VK_CAPITAL &&
 		(!TestFlag(k->flags, LLKHF_INJECTED) || k->dwExtraInfo == KeyHold::c_Replayed) && g_enabled.IsEnabled()) {
 		auto cfg = conf_get_unsafe();
-		if (cfg->capslock_off && !cfg->IsSkipProgramTop()) return 1;
+		if (cfg->capslock_off && !cfg->IsSkipProgramTop()) {
+			const bool up = TestFlag(k->flags, LLKHF_UP);
+			const auto& curk = curKeys.GetHk();
+			const bool hasCmd = curk.HasMod(VK_CONTROL) || curk.HasMod(VK_MENU) || curk.HasMod(VKE_WIN);
+			const bool capsOn = !up && Utils::IsCapslockEnabled();
+			if (caps_off.Swallow(up, curKeys.IsHold(), capsOn, hasCmd)) return 1;
+			if (!up) LOG_ANY("capslock: on while capslock_off, letting physical CapsLock turn it off");
+		}
 	}
 
 	return CallNextHookEx(0, nCode, wParam, lParam);

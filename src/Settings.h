@@ -299,6 +299,13 @@ public:
         std::terminate();
     }
 
+    bool HasEmulateCapsLock() const {
+        for (const auto& key : GetHk(hk_EmulateCapsLock).keys.keys) {
+            if (!key.IsEmpty()) return true;
+        }
+        return false;
+    }
+
     std::generator < std::tuple<HotKeyType, const CHotKey&>> All_hot_keys() const {
         for (const auto& it : hotkeysList) {
             for (const auto& key : it.keys.keys) {

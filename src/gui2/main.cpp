@@ -531,7 +531,19 @@ void StartGui() {
 				return 0;
 			}
 
+			constexpr UINT_PTR kCapsOffTimer = 100;
+			if (msg == WM_TIMER && wParam == kCapsOffTimer) {
+				KillTimer(hwnd, kCapsOffTimer);
+				SettingsIpc::CapsLockOffNow(true);
+				capsChanged(false);
+				return 0;
+			}
+
 			if (msg == WM_CapsLockNotif) {
+				if (wParam == 1) {
+					SetTimer(hwnd, kCapsOffTimer, 200, nullptr);
+					return 0;
+				}
 				capsChanged(true);
 				return 0;
 			}

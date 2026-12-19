@@ -41,6 +41,9 @@ class CoreWorker {
 				if (msg.wParam == WTS_SESSION_UNLOCK || msg.wParam == WTS_SESSION_LOCK) {
 					hooker.ClearAllKeys();
 				}
+				if (msg.wParam == WTS_SESSION_UNLOCK || msg.wParam == WTS_CONSOLE_CONNECT || msg.wParam == WTS_REMOTE_CONNECT) {
+					if (g_guiHandle) PostMessageW(g_guiHandle, WM_CapsLockNotif, 1, 0);
+				}
 			}
 			else if (msg.message == WM_TIMER) {
 				auto timerId = msg.wParam;

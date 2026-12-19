@@ -1,5 +1,6 @@
 ﻿#pragma once
 
+#include "CapsLockOff.h"
 #include "CaretFlagPoke.h"
 
 class Hooker {
@@ -33,6 +34,7 @@ public: class HookerKeyboard {
 		HotKeyType pending_double_hk{};
 		TKeyCode pending_double_vk{};
 		TimePoint pending_double_time;
+		CapsLockOffFilter caps_off;
 
 		public: TimePoint last_mouse_click_time;
 
@@ -78,18 +80,23 @@ private: inline static HookerKeyboard hookerKeyb;
 		LOG_WARN("hook: a {} event came {} ms late", what, late);
 	}
 
-	//static void CALLBACK WinEventProc_SwitchDesk(
-	//	HWINEVENTHOOK hWinEventHook,
-	//	DWORD event,
-	//	HWND hwnd,
-	//	LONG idObject,
-	//	LONG idChild,
-	//	DWORD dwEventThread,
-	//	DWORD dwmsEventTime
-	//) {
-	//	LOG_ANY("WinEventProc_SwitchDesk");
-	//	Worker()->PostMsg(Message_ClearWorlds{});
-	//}
+	// Смена рабочего стола (UAC / Secure Desktop, Ctrl+Alt+Del, экран блокировки): пока там были, хук клавиш не работал -
+	// сбросить состояние клавиш и проверить, не просочился ли CapsLock при capslock_off.
+	static void CALLBACK WinEventProc_SwitchDesk(
+		HWINEVENTHOOK,
+		DWORD,
+		HWND,
+		LONG,
+		LONG,
+		DWORD,
+		DWORD
+	) {
+		LOG_ANY("hook: desktop switch");
+		hookerKeyb = {};
+		KeyHold::ForgetRemaps();
+		Worker()->PostMsg(Message_ClearWorlds{});
+		if (g_guiHandle) PostMessageW(g_guiHandle, WM_CapsLockNotif, 1, 0);
+	}
 
 
 	static void CALLBACK WinEventProc(HWINEVENTHOOK hWinEventHook, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime) {
@@ -217,6 +224,16 @@ public:
 			//| WINEVENT_SKIPOWNPROCESS
 		);
 		IFW_LOG(hHookEventGlobal.IsValid());
+
+		hHookEventGlobalSwitchDesk = SetWinEventHook(
+			EVENT_SYSTEM_DESKTOPSWITCH,
+			EVENT_SYSTEM_DESKTOPSWITCH,
+			NULL,
+			WinEventProc_SwitchDesk,
+			0, 0,
+			WINEVENT_OUTOFCONTEXT
+		);
+		IFW_LOG(hHookEventGlobalSwitchDesk.IsValid());
 
 		RETURN_SUCCESS;
 	}

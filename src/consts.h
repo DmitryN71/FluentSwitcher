@@ -28,7 +28,7 @@ static const UINT WM_UpdateDone = 0xBFFF - 15;  // lParam - Update::Installing* 
 static const UINT WM_ForegroundChanged = 0xBFFF - 14; // окно впереди сменилось: флаг на указателе мыши "ненадолго"
                                                       // (MouseFlag.h)
 static const UINT WM_RulesResult = 0xBFFF - 12; // lParam - RulesFile::Refreshed* от потока правил (gui2/main.cpp)
-static const UINT WM_CapsLockNotif = 0xBFFF - 13; // отпустили CapsLock: стрелка CapsLock у флага (flag_capslock), gui2/main.cpp
+static const UINT WM_CapsLockNotif = 0xBFFF - 13; // wParam 0 - отпустили CapsLock (стрелка у флага); wParam 1 - возврат с UAC / экрана блокировки / RDP (погасить CapsLock при capslock_off), gui2/main.cpp
 
 static const UINT c_timerKeyloggerDefence = 12;
 static const TChar c_sArgAutostart[] = L"/autostart";

@@ -36,8 +36,12 @@ namespace SettingsIpc {
 
 	// CapsLock выключили в настройках (capslock_off), а он горит: погасить - одно нажатие с нашей меткой (хук его
 	// пропускает). Состояние CapsLock - как у окна впереди (поток без своего ввода видел бы старое).
-	inline void CapsLockOffNow() {
-		if (!conf_get_unsafe()->capslock_off || !g_enabled.IsEnabled()) return;
+	// onlyIfNoEmulate - после возврата с UAC / экрана блокировки / RDP: гасить, только если не назначено "Нажать CapsLock"
+	// и окно впереди не в списке исключений.
+	inline void CapsLockOffNow(bool onlyIfNoEmulate = false) {
+		auto cfg = conf_get_unsafe();
+		if (!cfg->capslock_off || !g_enabled.IsEnabled()) return;
+		if (onlyIfNoEmulate && (cfg->HasEmulateCapsLock() || cfg->IsSkipProgramTop())) return;
 		HWND fg = GetForegroundWindow();
 		const DWORD tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0, self = GetCurrentThreadId();
 		const bool attached = tid && tid != self && AttachThreadInput(self, tid, TRUE);

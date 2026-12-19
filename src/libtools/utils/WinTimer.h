@@ -20,8 +20,9 @@ class WinTimer {
 			UINT_PTR timerId = wParam - 1;
 			if (timerId < Inst->timerCallbacks.size()) {
 				Inst->timerCallbacks[timerId]();
+				return 0;
 			}
-			return 0;
+			break;
 		}
 		}
 

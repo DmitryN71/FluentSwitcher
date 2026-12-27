@@ -38,11 +38,17 @@ class CoreWorker {
 			}
 			else if (msg.message == WM_WTSSESSION_CHANGE) {
 				LOG_ANY("WM_WTSSESSION_CHANGE {}", (int)msg.wParam);
-				if (msg.wParam == WTS_SESSION_UNLOCK || msg.wParam == WTS_SESSION_LOCK) {
+				if (msg.wParam == WTS_SESSION_LOCK) {
+					KeyHold::AbortAll();
+					KeyHold::InvalidateCanHoldCache();
+					hooker.ClearAllKeys();
+				}
+				else if (msg.wParam == WTS_SESSION_UNLOCK) {
+					KeyHold::InvalidateCanHoldCache();
 					hooker.ClearAllKeys();
 				}
 				if (msg.wParam == WTS_SESSION_UNLOCK || msg.wParam == WTS_CONSOLE_CONNECT || msg.wParam == WTS_REMOTE_CONNECT) {
-					if (g_guiHandle) PostMessageW(g_guiHandle, WM_CapsLockNotif, 1, 0);
+					PostGuiMessage(WM_CapsLockNotif, 1, 0);
 				}
 			}
 			else if (msg.message == WM_TIMER) {
@@ -89,11 +95,15 @@ public:
         core_work = std::thread(std::bind(&CoreWorker::StartMonitor, this));
     }
 
-    ~CoreWorker() {
-
-		PostMessage(m_hWnd, WM_QUIT, 0, 0);
+    void Stop() {
+		if (HWND h = m_hWnd.exchange(nullptr)) {
+			PostMessageW(h, WM_QUIT, 0, 0);
+		}
 		if (core_work.joinable())
 			core_work.join();
-		m_hWnd = nullptr;
+    }
+
+    ~CoreWorker() {
+		Stop();
     }
 };

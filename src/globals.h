@@ -3,28 +3,35 @@
 #include "EnableHolder.h"
 #include "utils/accessibil.h"
 
-// one-time write...
-inline HWND g_guiHandle = nullptr;
+// Пишется на старте StartGui() и обнуляется до разрушения WinTimer.
+inline std::atomic<HWND> g_guiHandle{ nullptr };
 
-//inline TStatus OpenClipboard(CAutoClipBoard& clip) { return clip.Open(g_guiHandle); }
-//inline bool OpenClipboard2(CAutoClipBoard& clip) { auto res = OpenClipboard(clip); IFS_LOG(res); return res == SW_ERR_SUCCESS; }
+inline bool PostGuiMessage(UINT msg, WPARAM wParam = 0, LPARAM lParam = 0) {
+	HWND h = g_guiHandle.load(std::memory_order_acquire);
+	return h != nullptr && PostMessageW(h, msg, wParam, lParam) != FALSE;
+}
 
 inline EnableHodler g_enabled{};
 // Эту копию запустило обновление (--updated, UpdateInstall.h).
 inline bool g_updatedStart = false;
 // Пользователь сам включал или выключал программу: повторные попытки включиться при запуске (WinMain) его не перебивают.
 inline std::atomic<bool> g_enableTouched = false;
-// inline std::atomic_bool hk_edit_now = false; // пока не нужно.
+inline bool IsAdminOk() { return Utils::IsSelfElevated() || !conf_get_unsafe()->MonitorAdmin(); }
 // otherWindow: раскладка другая потому, что впереди другое окно со своей раскладкой (звука переключения нет).
-inline void new_layout_request(HKL layout = 0, bool otherWindow = false) { PostMessage(g_guiHandle, WM_LayNotif, (WPARAM)layout, otherWindow); }
+inline void new_layout_request(HKL layout = 0, bool otherWindow = false) { PostGuiMessage(WM_LayNotif, (WPARAM)layout, otherWindow); }
 // Включили или выключили сами (сочетание, меню у значка, окно настроек): запомнить до следующего запуска (enabled).
-inline void enabled_changed() { PostMessage(g_guiHandle, WM_EnabledChanged, 0, 0); }
-inline void try_toggle_enable() { g_enableTouched = true; if (g_enabled.TryToggle()) { new_layout_request(); enabled_changed(); } } // todo not thread safe
+inline void enabled_changed() { PostGuiMessage(WM_EnabledChanged, 0, 0); }
+inline void try_toggle_enable() {
+	g_enableTouched = true;
+	if (g_enabled.TryToggleIfAllowed(IsAdminOk())) {
+		new_layout_request();
+		enabled_changed();
+	}
+}
 inline void show_main_wind(int mode = 0) {
-	WinUtils::PostMsg(g_guiHandle, WM_ShowWindow, mode);
+	PostGuiMessage(WM_ShowWindow, (WPARAM)mode, 0);
 }
 
-inline void ApplyAcessebil() {	AllowAccessibilityShortcutKeys(!conf_get_unsafe()->disableAccessebility);}
-inline bool IsAdminOk() { return Utils::IsSelfElevated() || !conf_get_unsafe()->MonitorAdmin(); }
+inline void ApplyAcessebil() { AllowAccessibilityShortcutKeys(!conf_get_unsafe()->disableAccessebility); }
 
 

@@ -31,6 +31,8 @@
 #pragma comment(lib, "shlwapi.lib")
 #include <shlobj.h>           // the report to the developer: the desktop, Explorer
 #include <tlhelp32.h>         // ... the running programs
+#include <wbemidl.h>          // ... SecurityCenter2 WMI query (no static AV process names in binary)
+#pragma comment(lib, "wbemuuid.lib")
 #include <mapi.h>             // ... the letter with the file (Simple MAPI)
 #include <map>
 #include <set>
@@ -49,6 +51,15 @@ void MergeEngineLearned(Config& edit, const Config& saved, const nlohmann::json&
 {
     const nlohmann::json& before = saved.Json();
     nlohmann::json& out = edit.Json();
+    auto sameWord = [](const nlohmann::json& a, const nlohmann::json& b) {
+        if (a.is_string() && b.is_string())
+            return AutoSwitch::Lower(FromUtf8(a.get<std::string>()).ToStdWstring()) ==
+                   AutoSwitch::Lower(FromUtf8(b.get<std::string>()).ToStdWstring());
+        return a == b;
+    };
+    auto findWord = [&](const nlohmann::json& arr, const nlohmann::json& word) {
+        return std::find_if(arr.begin(), arr.end(), [&](const nlohmann::json& x) { return sameWord(x, word); });
+    };
     for (const char* key : { "autoswitch_exceptions", "autoswitch_force", "two_caps_exceptions" })
     {
         const auto d = now.find(key);
@@ -62,29 +73,59 @@ void MergeEngineLearned(Config& edit, const Config& saved, const nlohmann::json&
         const auto b = before.find(key);
         for (const auto& word : *d)
         {
-            const bool known = b != before.end() && b->is_array() && std::find(b->begin(), b->end(), word) != b->end();
-            if (!known && std::find(out[key].begin(), out[key].end(), word) == out[key].end())
+            const bool known = b != before.end() && b->is_array() && findWord(*b, word) != b->end();
+            if (!known && findWord(out[key], word) == out[key].end())
                 out[key].push_back(word);
         }
         // And the words the engine took back since (the fix undone right after the third one, gui2 uncount): there when
         // the window read the file, not on the disk any more - out of what it writes too.
         if (b != before.end() && b->is_array())
             for (const auto& word : *b)
-                if (std::find(d->begin(), d->end(), word) == d->end())
+                if (findWord(*d, word) == d->end())
                 {
                     auto& list = out[key];
-                    if (const auto it = std::find(list.begin(), list.end(), word); it != list.end())
+                    if (const auto it = findWord(list, word); it != list.end())
                         list.erase(it);
                 }
     }
-    // And on / off kept for the next start ("enabled": Win+F8, the menu, the switch here - the engine writes it).
-    for (const char* key : { "autoswitch_undo", "autoswitch_fix", "two_caps_undo", "enabled" })
+    // And on / off kept for the next start ("enabled": Win+F8, the menu, the switch here - the engine writes it),
+    // plus layouts_away (the engine manages removed Windows layouts; the settings window never edits it).
+    for (const char* key : { "autoswitch_undo", "autoswitch_fix", "two_caps_undo", "enabled", "layouts_away" })
     {
         const auto d = now.find(key);
         if (d != now.end())
             out[key] = *d;
         else
             out.erase(key);
+    }
+    // Newly discovered Windows layouts in layouts_info: merge entries added by the engine while this window was open.
+    if (const auto d = now.find("layouts_info"); d != now.end() && d->is_array())
+    {
+        auto hasLayout = [](const nlohmann::json& arr, const std::string& hkl) {
+            for (const auto& item : arr)
+                if (item.is_object() && item.value("layout", std::string()) == hkl)
+                    return true;
+            return false;
+        };
+        const auto b = before.find("layouts_info");
+        if (!out.contains("layouts_info") || !out["layouts_info"].is_array())
+        {
+            out["layouts_info"] = *d;
+        }
+        else
+        {
+            for (const auto& item : *d)
+            {
+                if (!item.is_object())
+                    continue;
+                const std::string hkl = item.value("layout", std::string());
+                if (hkl.empty())
+                    continue;
+                const bool wasKnown = b != before.end() && b->is_array() && hasLayout(*b, hkl);
+                if (!wasKnown && !hasLayout(out["layouts_info"], hkl))
+                    out["layouts_info"].push_back(item);
+            }
+        }
     }
     // The automatic switch on / off: the engine writes it too (the tray menu, its hotkey) - as on the disk, unless it was
     // changed here (review 11.10.2026: an unrelated Apply wrote the window's old value back, and it came back on).
@@ -108,8 +149,8 @@ void MergeEngineLearned(Config& edit, const Config& saved, const nlohmann::json&
             return nlohmann::json::array();
         return (*all)[key];
     };
-    auto has = [](const nlohmann::json& list, const nlohmann::json& word) {
-        return list.is_array() && std::find(list.begin(), list.end(), word) != list.end();
+    auto has = [&](const nlohmann::json& list, const nlohmann::json& word) {
+        return list.is_array() && findWord(list, word) != list.end();
     };
     nlohmann::json learned = nlohmann::json::object();
     for (const char* key : { "autoswitch_exceptions", "autoswitch_force", "two_caps_exceptions" })
@@ -199,9 +240,20 @@ wxString JournalReport(const wxString& folder, const Config& config, int* errors
     wxString first, last;
     int switched = 0, backs = 0, hands = 0;
     bool any = false;
+    wxString journalDir = folder + "\\log";
+    if (!wxFileExists(journalDir + "\\autoswitch.log") && !wxFileExists(journalDir + "\\autoswitch.old.log"))
+    {
+        wxString local;
+        if (wxGetEnv("LOCALAPPDATA", &local) && !local.empty())
+        {
+            const wxString fb = local + "\\FluentSwitcher\\log";
+            if (wxFileExists(fb + "\\autoswitch.log") || wxFileExists(fb + "\\autoswitch.old.log"))
+                journalDir = fb;
+        }
+    }
     for (const char* name : { "autoswitch.old.log", "autoswitch.log" })
     {
-        const wxString path = folder + "\\log\\" + name;
+        const wxString path = journalDir + "\\" + name;
         if (!wxFileExists(path)) // the old one is there only after the journal grew over a megabyte
             continue;
         wxLogNull quiet; // a file being written by the engine: no message boxes of wxWidgets
@@ -313,14 +365,67 @@ wxString KeyboardPrograms()
                              "steelseries", "x-mouse", "mahou" });
 }
 
-// Running antivirus programs other than Windows' own: a "secure keyboard input" of theirs hides the typed letters from
-// every program that watches the keyboard (Maz, 14.10.2026: the letters typed in a search field of a shop never reached
-// the program, the Backspaces did).
+// Installed third-party antivirus products via Windows Security Center (WMI ROOT\SecurityCenter2), queried only when
+// building the report: avoids embedding a static list of AV process names inside a binary with a keyboard hook.
 wxString AntivirusPrograms()
 {
-    return RunningPrograms({ "avp.exe", "avpui.exe", "ekrn.exe", "egui.exe", "dwservice.exe", "dwengine.exe",
-                             "spideragent.exe", "bdagent.exe", "bdservicehost.exe", "avastui.exe", "avgui.exe",
-                             "norton", "mcshield.exe", "mbamservice.exe", "sophos", "avira", "360tray.exe" });
+    wxArrayString found;
+    const HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool needUninit = SUCCEEDED(hrInit);
+    if (SUCCEEDED(hrInit) || hrInit == RPC_E_CHANGED_MODE)
+    {
+        IWbemLocator* locator = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER, IID_IWbemLocator,
+                                       (void**)&locator)) &&
+            locator)
+        {
+            IWbemServices* services = nullptr;
+            BSTR ns = SysAllocString(L"ROOT\\SecurityCenter2");
+            if (ns && SUCCEEDED(locator->ConnectServer(ns, nullptr, nullptr, nullptr, 0, nullptr, nullptr, &services)) &&
+                services)
+            {
+                CoSetProxyBlanket(services, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr, RPC_C_AUTHN_LEVEL_CALL,
+                                  RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE);
+                BSTR lang = SysAllocString(L"WQL");
+                BSTR query = SysAllocString(L"SELECT displayName FROM AntiVirusProduct");
+                IEnumWbemClassObject* enumerator = nullptr;
+                if (lang && query &&
+                    SUCCEEDED(services->ExecQuery(lang, query, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                                                  nullptr, &enumerator)) &&
+                    enumerator)
+                {
+                    IWbemClassObject* obj = nullptr;
+                    ULONG returned = 0;
+                    while (enumerator->Next(2000, 1, &obj, &returned) == S_OK && returned == 1)
+                    {
+                        VARIANT v{};
+                        if (SUCCEEDED(obj->Get(L"displayName", 0, &v, nullptr, nullptr)) && v.vt == VT_BSTR && v.bstrVal)
+                        {
+                            const wxString name(v.bstrVal);
+                            const wxString lower = name.Lower();
+                            if (!name.empty() && !lower.Contains("windows defender") && !lower.Contains("microsoft defender") &&
+                                found.Index(name) == wxNOT_FOUND)
+                                found.Add(name);
+                        }
+                        VariantClear(&v);
+                        obj->Release();
+                    }
+                    enumerator->Release();
+                }
+                if (lang) SysFreeString(lang);
+                if (query) SysFreeString(query);
+                services->Release();
+            }
+            if (ns) SysFreeString(ns);
+            locator->Release();
+        }
+    }
+    if (needUninit)
+        CoUninitialize();
+    wxString list;
+    for (const wxString& name : found)
+        list += (list.empty() ? "" : ", ") + name;
+    return list.empty() ? wxString("none") : list;
 }
 
 // The settings without what is personal: the learned words and the lists of words, the commands' programs and texts,
@@ -535,8 +640,18 @@ bool OpenLetter(const wxString& path)
             }
         }
         auto encode = [](const std::wstring& s) {
+            std::string utf8;
+            if (!s.empty())
+            {
+                const int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0, nullptr, nullptr);
+                if (n > 0)
+                {
+                    utf8.resize(n);
+                    WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(), utf8.data(), n, nullptr, nullptr);
+                }
+            }
             std::wstring out;
-            for (unsigned char c : std::string(wxString(s).utf8_str()))
+            for (unsigned char c : utf8)
                 out += isalnum(c) || strchr("-_.~", c) ? std::wstring(1, (wchar_t)c) : std::format(L"%{:02X}", c);
             return out;
         };
@@ -945,7 +1060,8 @@ SettingsFrame::SettingsFrame(const Config& config, const wxString& folder, unsig
                              const wxString& loadError, int section)
     : wxFrame(nullptr, wxID_ANY, "FluentSwitcher"),
       m_saved(config), m_edit(config), m_folder(folder), m_enginePid(enginePid), m_canSave(loadError.empty()),
-      m_highlightTimer(this), m_savedTimer(this)
+      m_highlightTimer(this), m_savedTimer(this), m_startPollTimer(this), m_elevatePollTimer(this),
+      m_rulesRefreshTimer(this)
 {
     SetIcon(wxICON(aaaa));
     SetBackgroundColour(g.bg);
@@ -1042,6 +1158,18 @@ SettingsFrame::SettingsFrame(const Config& config, const wxString& folder, unsig
         m_savedShown = false;
         m_apply->SetText(T("Применить"));
     }, m_savedTimer.GetId());
+    Bind(wxEVT_TIMER, [this](wxTimerEvent&) {
+        m_startPollTicks++;
+        if (Engine::Find(m_folder, m_enginePid) || m_startPollTicks >= 30)
+        {
+            m_startPollTimer.Stop();
+            if (m_startButton)
+                m_startButton->Enable(true);
+            RefreshEngine();
+        }
+    }, m_startPollTimer.GetId());
+    Bind(wxEVT_TIMER, [this](wxTimerEvent&) { PollElevateStep(); }, m_elevatePollTimer.GetId());
+    Bind(wxEVT_TIMER, [this](wxTimerEvent&) { RefreshRulesLabel(); }, m_rulesRefreshTimer.GetId());
     Bind(wxEVT_UPDATE_UI, [this](wxUpdateUIEvent& e) {
         const bool changed = m_canSave && HasChanges();
         if (changed && m_savedShown) // changed again: it is Apply again
@@ -1559,13 +1687,13 @@ void SettingsFrame::BuildGeneral()
                     T("Настройки сохранятся и подействуют при запуске"), [&](wxWindow* card) {
                         notRunning = card;
                         FluentButton* start = new FluentButton(card, wxID_ANY, T("Запустить"), true);
-                        start->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+                        m_startButton = start;
+                        start->Bind(wxEVT_BUTTON, [this, start](wxCommandEvent&) {
                             if (!Engine::Start(m_folder))
                                 return SetStatus(T("Не нашёл FluentSwitcher.exe в папке приложения"), true);
-                            // It needs a moment to create its window.
-                            for (int wait = 0; wait < 30 && !Engine::Find(m_folder, m_enginePid); wait++)
-                                wxMilliSleep(100);
-                            RefreshEngine();
+                            start->Enable(false);
+                            m_startPollTicks = 0;
+                            m_startPollTimer.Start(100);
                         });
                         return start;
                     });
@@ -1901,10 +2029,20 @@ wxString SettingsFrame::DropCoveredForced()
 void SettingsFrame::RestartMovedCounts(const Config& saved)
 {
     nlohmann::json& out = m_edit.Json();
-    const auto counts = out.find("autoswitch_undo");
-    if (counts == out.end() || !counts->is_object() || counts->empty())
+    const auto undo = out.find("autoswitch_undo");
+    const auto fix = out.find("autoswitch_fix");
+    const bool hasUndo = undo != out.end() && undo->is_object() && !undo->empty();
+    const bool hasFix = fix != out.end() && fix->is_object() && !fix->empty();
+    if (!hasUndo && !hasFix)
         return;
     const std::vector<HKL> layouts = SwitchLayouts(m_edit);
+    auto hasWord = [](const wxArrayString& list, const wxString& w) {
+        const std::wstring lw = AutoSwitch::Lower(w.ToStdWstring());
+        for (const wxString& x : list)
+            if (AutoSwitch::Lower(x.ToStdWstring()) == lw)
+                return true;
+        return false;
+    };
     for (const char* key : { "autoswitch_exceptions", "autoswitch_force" })
     {
         const wxArrayString defaults = DefaultsOf(key);
@@ -1912,14 +2050,18 @@ void SettingsFrame::RestartMovedCounts(const Config& saved)
         auto restart = [&](const wxArrayString& from, const wxArrayString& to) {
             for (const wxString& w : from)
             {
-                if (to.Index(w, false) != wxNOT_FOUND)
+                if (hasWord(to, w))
                     continue;
                 wxArrayString forms = OtherForms(w, layouts);
                 forms.Add(w);
                 for (const wxString& form : forms)
                 {
                     const std::wstring core = AutoSwitch::Lower(AutoSwitch::Letters(form.ToStdWstring()).core);
-                    counts->erase(wxString(core).utf8_string());
+                    const std::string utf8 = wxString(core).utf8_string();
+                    if (hasUndo)
+                        undo->erase(utf8);
+                    if (hasFix)
+                        fix->erase(utf8);
                 }
             }
         };
@@ -1934,9 +2076,19 @@ void SettingsFrame::TakeLearnedNow()
 {
     if (!m_canSave || !wxFileExists(m_saved.Path()))
         return;
+    Config disk;
+    wxString error;
+    {
+        ConfigLock lock;
+        if (!disk.Load(m_saved.Path(), &error))
+            return;
+    }
+    const nlohmann::json& now = std::as_const(disk).Json();
     const Config read = m_saved;
-    TakeEngineLearned(m_saved, read);
-    TakeEngineLearned(m_edit, read);
+    MergeEngineLearned(m_saved, read, now);
+    MergeEngineLearned(m_edit, read, now);
+    if (m_autoswitchToggle)
+        m_autoswitchToggle->SetOn(m_edit.GetBool("autoswitch", false));
     RefillWordLists();
 }
 
@@ -1954,9 +2106,11 @@ void SettingsFrame::BuildAutoSwitch()
     // The automatic layout switch (the engine's AutoSwitch.h): autoswitch, and in the middle of a word, autoswitch_early;
     // the words never switched, autoswitch_exceptions, and always switched, autoswitch_force; the journal,
     // autoswitch_journal. Short texts on the cards, the details in their tooltips.
-    CardTip(Toggle(WithTip(T("Автопереключение раскладки")),
-                   T("Слово не в той раскладке исправляется само после пробела, Enter или Tab: ghbdtn – «привет»"),
-                   "autoswitch", false),
+    m_autoswitchToggle = static_cast<ToggleSwitch*>(
+        Toggle(WithTip(T("Автопереключение раскладки")),
+               T("Слово не в той раскладке исправляется само после пробела, Enter или Tab: ghbdtn – «привет»"),
+               "autoswitch", false));
+    CardTip(m_autoswitchToggle,
             T("Переключает, когда набранного нет в словаре Windows своего языка, а те же клавиши в другой раскладке – "
               "слово. Короткие слова решает по соседям: f vj;yj – «а можно», ns ult – «ты где», а plan B и «5 шт» не "
               "трогает. Адрес и частые аббревиатуры, набранные не в той раскладке, исправляет: еюьу – t.me, ГЫИ – USB.\nНе трогает: слова с цифрами, "
@@ -2014,10 +2168,16 @@ void SettingsFrame::BuildAutoSwitch()
                 wxBoxSizer* row = new wxBoxSizer(wxHORIZONTAL);
                 FluentButton* open = new FluentButton(box, wxID_ANY, T("Открыть"));
                 open->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
-                    const wxString file = m_folder + "\\log\\autoswitch.log";
-                    if (!wxFileExists(file))
-                        return SetStatus(T("Журнала ещё нет: включите его и подождите первого переключения"), true);
-                    OpenAsUser(file.ToStdWstring());
+                    for (const wxString& dir : LogFolders(m_folder))
+                    {
+                        const wxString file = dir + "\\autoswitch.log";
+                        if (wxFileExists(file))
+                        {
+                            OpenAsUser(file.ToStdWstring());
+                            return;
+                        }
+                    }
+                    SetStatus(T("Журнала ещё нет: включите его и подождите первого переключения"), true);
                 });
                 journal = new ToggleSwitch(box, m_edit.GetBool("autoswitch_journal", false));
                 row->Add(open, 0, wxALIGN_CENTER_VERTICAL);
@@ -2157,22 +2317,56 @@ void SettingsFrame::BuildHotkeys()
             Changed();
         }
     };
+    for (wxWindow* child : quick->GetChildren())
+        if (wxTextCtrl* tc = wxDynamicCast(child, wxTextCtrl))
+            tc->Bind(wxEVT_KILL_FOCUS, [this, tc](wxFocusEvent& e) {
+                tc->ChangeValue(wxString::Format("%d", m_edit.GetInt("quick_press_ms", 280)));
+                e.Skip();
+            });
     Toggle(T("Отключить залипание клавиш"),
            T("Пять нажатий Shift и другие сочетания специальных возможностей Windows не будут открывать их окна"),
            "disableAccessebility", false);
     FinishPage();
 }
 
-wxString SettingsFrame::SameHotkey(const wxString& one, const char* except) const
+wxString SettingsFrame::SameHotkey(const wxString& one, const char* except, int exceptLayout, int exceptCommand) const
 {
     for (const HotkeyAction& action : HotkeyActions())
     {
-        if (strcmp(action.key, except) == 0)
+        if (except && strcmp(action.key, except) == 0)
             continue;
         for (const wxString& other : SplitHotkeys(m_edit.GetHotkeys(action.key)))
             if (other.IsSameAs(one, false))
                 return T("Так же назначено: «") + T(action.title) + T("»");
     }
+    const auto& file = std::as_const(m_edit).Json();
+    if (const auto lays = file.find("layouts_info"); lays != file.end() && lays->is_array())
+        for (size_t i = 0; i < lays->size(); i++)
+        {
+            if ((int)i == exceptLayout || !(*lays)[i].is_object())
+                continue;
+            const wxString hk = FromUtf8((*lays)[i].value("hotkey", std::string()));
+            for (const wxString& other : SplitHotkeys(hk))
+                if (other.IsSameAs(one, false))
+                    return T("Так же назначено: «") + LayoutName(FromUtf8((*lays)[i].value("layout", std::string()))) + T("»");
+        }
+    if (const auto cmds = file.find("run_programs"); cmds != file.end() && cmds->is_array())
+        for (size_t i = 0; i < cmds->size(); i++)
+        {
+            if ((int)i == exceptCommand || !(*cmds)[i].is_object())
+                continue;
+            const wxString hk = FromUtf8((*cmds)[i].value("hotkey", std::string()));
+            for (const wxString& other : SplitHotkeys(hk))
+                if (other.IsSameAs(one, false))
+                {
+                    const bool snippet = (*cmds)[i].value("type", 0) == 1;
+                    const wxString cmd = FromUtf8((*cmds)[i].value("cmd", std::string()));
+                    wxString title = snippet ? T("Вставить текст") : T("Запустить приложение");
+                    if (!cmd.empty())
+                        title += ": " + (snippet ? cmd.Left(40) : wxFileName(cmd).GetFullName());
+                    return T("Так же назначено: «") + title + T("»");
+                }
+        }
     return wxString();
 }
 
@@ -2398,6 +2592,7 @@ void SettingsFrame::BuildLayouts()
             RefreshDoubleWaits();
             Changed();
         };
+        editor->sameAs = [this, i](const wxString& one) { return SameHotkey(one, nullptr, (int)i); };
     }
     // The hotkeys of both pages are there now: which of them wait for a second press (DoubleWait).
     RefreshDoubleWaits();
@@ -2587,28 +2782,45 @@ void SettingsFrame::BuildCommands()
 void SettingsFrame::FillCommands()
 {
     HotkeyEditor::CancelRecording();
+    m_rebuildingCommands = false;
     m_commandsColumn->Clear(true);
     wxScrolledWindow* page = m_commandsPage;
     wxBoxSizer* column = m_commandsColumn;
-    auto& list = m_edit.Json()["run_programs"];
-    if (!list.is_array())
-        list = nlohmann::json::array();
+    static const nlohmann::json kNoCommands = nlohmann::json::array();
+    const auto& file = std::as_const(m_edit).Json();
+    const auto found = file.find("run_programs");
+    const nlohmann::json& list = found != file.end() && found->is_array() ? *found : kNoCommands;
+    auto validIdx = [this](size_t idx) {
+        if (m_rebuildingCommands)
+            return false;
+        const auto& j = std::as_const(m_edit).Json();
+        const auto it = j.find("run_programs");
+        return it != j.end() && it->is_array() && idx < it->size();
+    };
 
     AddSettingsCard(page, column, T("Команды по сочетанию клавиш"),
                     T("Запустить приложение или вставить текст. В тексте @@(…) нажимает клавиши: "
                       "@@(Ctrl + A) – выделить всё, @@(Enter) – новая строка"),
                     [this](wxWindow* card) {
                         FluentButton* add = new FluentButton(card, wxID_ANY, T("Добавить команду"), true);
-                        add->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
-                            m_edit.Json()["run_programs"].push_back({ { "args", "" }, { "cmd", "" }, { "delay", 0 },
-                                                                       { "elevated", false }, { "enabled", true },
-                                                                       { "hotkey", "" }, { "type", 0 } });
+                        add->Bind(wxEVT_BUTTON, [this, add](wxCommandEvent&) {
+                            if (m_rebuildingCommands)
+                                return;
+                            m_rebuildingCommands = true;
+                            add->Enable(false);
+                            auto& all = m_edit.Json()["run_programs"];
+                            if (!all.is_array())
+                                all = nlohmann::json::array();
+                            all.push_back({ { "args", "" }, { "cmd", "" }, { "delay", 0 },
+                                            { "elevated", false }, { "enabled", true },
+                                            { "hotkey", "" }, { "type", 0 } });
                             Changed();
                             CallAfter([this] { FillCommands(); });
                         });
                         return add;
                     });
 
+    const bool recordSides = m_edit.GetBool("record_sides", false);
     for (size_t i = 0; i < list.size(); i++)
     {
         const auto& command = list[i];
@@ -2628,18 +2840,28 @@ void SettingsFrame::FillCommands()
             // What it does, on or off, remove.
             wxBoxSizer* top = new wxBoxSizer(wxHORIZONTAL);
             FluentChoice* kind = new FluentChoice(panel, { T("Запустить приложение"), T("Вставить текст") }, snippet ? 1 : 0);
-            kind->onChange = [this, kind, i] {
+            kind->onChange = [this, kind, i, validIdx] {
+                if (!validIdx(i))
+                    return;
+                m_rebuildingCommands = true;
+                kind->Enable(false);
                 m_edit.Json()["run_programs"][i]["type"] = kind->GetSelection();
                 Changed();
                 CallAfter([this] { FillCommands(); });
             };
             ToggleSwitch* on = new ToggleSwitch(panel, command.value("enabled", true));
-            on->onChange = [this, on, i] {
+            on->onChange = [this, on, i, validIdx] {
+                if (!validIdx(i))
+                    return;
                 m_edit.Json()["run_programs"][i]["enabled"] = on->IsOn();
                 Changed();
             };
             FluentButton* remove = new FluentButton(panel, wxID_ANY, kIconDelete, T("Удалить команду"));
-            remove->Bind(wxEVT_BUTTON, [this, i](wxCommandEvent&) {
+            remove->Bind(wxEVT_BUTTON, [this, remove, i, validIdx](wxCommandEvent&) {
+                if (!validIdx(i))
+                    return;
+                m_rebuildingCommands = true;
+                remove->Enable(false);
                 auto& all = m_edit.Json()["run_programs"];
                 all.erase(all.begin() + (std::ptrdiff_t)i);
                 Changed();
@@ -2652,7 +2874,9 @@ void SettingsFrame::FillCommands()
             if (!snippet)
             {
                 FluentButton* run = new FluentButton(panel, wxID_ANY, T("Выполнить сейчас"));
-                run->Bind(wxEVT_BUTTON, [this, i](wxCommandEvent&) {
+                run->Bind(wxEVT_BUTTON, [this, i, validIdx](wxCommandEvent&) {
+                    if (!validIdx(i))
+                        return;
                     if (HasChanges() && !Apply(false)) // the engine runs what is saved
                         return;
                     if (!m_engine || !Engine::RunCommand(m_engine, (int)i))
@@ -2666,7 +2890,9 @@ void SettingsFrame::FillCommands()
             // The program and its arguments, or the text.
             TextField* what = new TextField(panel, cmd, snippet ? 488 : 370, false, 4096); // a path, a text
             what->SetHint(snippet ? T("Текст, например: С уважением, Дмитрий") : T("Путь к приложению"));
-            what->onChange = [this, what, i] {
+            what->onChange = [this, what, i, validIdx] {
+                if (!validIdx(i))
+                    return;
                 m_edit.Json()["run_programs"][i]["cmd"] = ToUtf8(what->Value());
                 Changed();
             };
@@ -2676,12 +2902,16 @@ void SettingsFrame::FillCommands()
             if (!snippet)
             {
                 FluentButton* browse = new FluentButton(panel, wxID_ANY, T("Выбрать…"));
-                browse->Bind(wxEVT_BUTTON, [this, i](wxCommandEvent&) {
+                browse->Bind(wxEVT_BUTTON, [this, browse, i, validIdx](wxCommandEvent&) {
+                    if (!validIdx(i))
+                        return;
                     wxFileDialog dialog(this, T("Приложение для команды"), wxString(), wxString(),
                                         T("Приложения (*.exe;*.bat;*.cmd;*.lnk)|*.exe;*.bat;*.cmd;*.lnk|Все файлы (*.*)|*.*"),
                                         wxFD_OPEN | wxFD_FILE_MUST_EXIST);
-                    if (dialog.ShowModal() != wxID_OK)
+                    if (dialog.ShowModal() != wxID_OK || !validIdx(i))
                         return;
+                    m_rebuildingCommands = true;
+                    browse->Enable(false);
                     m_edit.Json()["run_programs"][i]["cmd"] = ToUtf8(dialog.GetPath());
                     Changed();
                     CallAfter([this] { FillCommands(); });
@@ -2693,12 +2923,16 @@ void SettingsFrame::FillCommands()
             {
                 TextField* args = new TextField(panel, FromUtf8(command.value("args", std::string())), 370, false, 4096);
                 args->SetHint(T("Необязательно"));
-                args->onChange = [this, args, i] {
+                args->onChange = [this, args, i, validIdx] {
+                    if (!validIdx(i))
+                        return;
                     m_edit.Json()["run_programs"][i]["args"] = ToUtf8(args->Value());
                     Changed();
                 };
                 NumberField* delay = new NumberField(panel, command.value("delay", 0));
-                delay->onChange = [this, delay, i] {
+                delay->onChange = [this, delay, i, validIdx] {
+                    if (!validIdx(i))
+                        return;
                     const int value = delay->Value();
                     if (value >= 0 && value <= 10000)
                     {
@@ -2706,6 +2940,13 @@ void SettingsFrame::FillCommands()
                         Changed();
                     }
                 };
+                for (wxWindow* child : delay->GetChildren())
+                    if (wxTextCtrl* tc = wxDynamicCast(child, wxTextCtrl))
+                        tc->Bind(wxEVT_KILL_FOCUS, [this, tc, i, validIdx](wxFocusEvent& e) {
+                            if (validIdx(i))
+                                tc->ChangeValue(wxString::Format("%d", std::as_const(m_edit).Json()["run_programs"][i].value("delay", 0)));
+                            e.Skip();
+                        });
                 wxFlexGridSizer* more = new wxFlexGridSizer(2, FromDIP(4), FromDIP(16));
                 more->Add(label(N_("Аргументы")));
                 more->Add(label(N_("Пауза, мс")));
@@ -2717,18 +2958,22 @@ void SettingsFrame::FillCommands()
             // Its hotkeys, and running it now.
             rows->Add(label(N_("Сочетание")), 0, wxTOP, FromDIP(10));
             wxBoxSizer* keysRow = new wxBoxSizer(wxHORIZONTAL);
-            HotkeyEditor* keys = new HotkeyEditor(panel, FromUtf8(command.value("hotkey", std::string())), 2, false);
-            keys->onChange = [this, keys, i] {
+            HotkeyEditor* keys = new HotkeyEditor(panel, FromUtf8(command.value("hotkey", std::string())), 2, recordSides);
+            keys->onChange = [this, keys, i, validIdx] {
+                if (!validIdx(i))
+                    return;
                 m_edit.Json()["run_programs"][i]["hotkey"] = ToUtf8(keys->Value());
                 RefreshDoubleWaits(); // a command's "twice" makes the single presses of those keys wait too
                 Changed();
             };
+            keys->sameAs = [this, i](const wxString& one) { return SameHotkey(one, nullptr, -1, (int)i); };
             keysRow->Add(keys, 0, wxALIGN_TOP);
             rows->Add(keysRow, 0, wxTOP, FromDIP(4));
             panel->SetSizer(rows);
             return panel;
         }, true);
     }
+    RefreshDoubleWaits();
     page->Layout();
     page->FitInside();
 }
@@ -2771,12 +3016,18 @@ void SettingsFrame::BuildAdvanced()
                     [&](wxWindow* card) { return delay = new NumberField(card, m_edit.GetInt("retype_delay_ms", 8)); });
     delay->onChange = [this, delay] {
         const int value = delay->Value();
-        if (value > 0 && value <= 100)
+        if (value >= 0 && value <= 100)
         {
             m_edit.SetInt("retype_delay_ms", value);
             Changed();
         }
     };
+    for (wxWindow* child : delay->GetChildren())
+        if (wxTextCtrl* tc = wxDynamicCast(child, wxTextCtrl))
+            tc->Bind(wxEVT_KILL_FOCUS, [this, tc](wxFocusEvent& e) {
+                tc->ChangeValue(wxString::Format("%d", m_edit.GetInt("retype_delay_ms", 8)));
+                e.Skip();
+            });
 
     // The report to the developer (above, DeveloperReport): the engine records with no typed text; at once, not by
     // Apply - it is not a setting.
@@ -2909,10 +3160,18 @@ void SettingsFrame::BuildAbout()
                                             button->SetText(UpdateButtonText());
                                         return button;
                                     });
-    Toggle(T("Обновлять правила переключения"),
-           wxString::Format(T("Раз в день – списки сокращений, зон сайтов и расширений файлов с GitHub, без новой версии "
-                              "приложения\nСейчас: %s"), RulesText()),
-           "update_rules", true);
+    ToggleSwitch* rulesToggle = nullptr;
+    m_rulesLabel = AddSettingsCard(
+        m_page, m_column, T("Обновлять правила переключения"),
+        wxString::Format(T("Раз в день – списки сокращений, зон сайтов и расширений файлов с GitHub, без новой версии "
+                           "приложения\nСейчас: %s"),
+                         RulesText()),
+        [&](wxWindow* card) { return rulesToggle = new ToggleSwitch(card, m_edit.GetBool("update_rules", true)); });
+    rulesToggle->onChange = [this, rulesToggle] {
+        m_edit.SetBool("update_rules", rulesToggle->IsOn());
+        RefreshRulesLabel();
+        Changed();
+    };
     AddSettingsCard(m_page, m_column, T("Основан на SimpleSwitcher"),
                     T("Автор оригинала – Aegel5. FluentSwitcher – изменённая версия: окно настроек и флаги в стиле "
                       "Windows 11, флаг у курсора, исправление с начала строки, запуск от администратора без "
@@ -2964,6 +3223,24 @@ wxString SettingsFrame::RulesText() const
     return T("встроенные");
 }
 
+void SettingsFrame::RefreshRulesLabel()
+{
+    if (!m_rulesLabel)
+        return;
+    SetCardDescription(
+        m_rulesLabel,
+        wxString::Format(T("Раз в день – списки сокращений, зон сайтов и расширений файлов с GitHub, без новой версии "
+                           "приложения\nСейчас: %s"),
+                         RulesText()));
+    for (wxWindow* w = m_rulesLabel; w; w = w->GetParent())
+        if (wxScrolledWindow* page = wxDynamicCast(w, wxScrolledWindow))
+        {
+            page->Layout();
+            page->FitInside();
+            break;
+        }
+}
+
 wxString SettingsFrame::UpdateButtonText() const
 {
     // "Обновить" first: the click installs then whatever the page (CheckUpdateNow).
@@ -2998,6 +3275,8 @@ wxString SettingsFrame::UpdateText(const Update::State& state)
 
 void SettingsFrame::CheckUpdateNow(FluentButton* button)
 {
+    if (m_checkingUpdate)
+        return;
     if (!m_updatePage.empty())
     {
         // "Обновить": the engine downloads, checks and installs the new version (UpdateInstall.h) and tells how it
@@ -3016,38 +3295,55 @@ void SettingsFrame::CheckUpdateNow(FluentButton* button)
         OpenAsUser(m_updatePage.ToStdWstring());
         return;
     }
-    // Seen at once, before the wait for GitHub (some 10 s when there is no network).
-    wxBusyCursor busy;
+    m_checkingUpdate = true;
     button->Enable(false);
     SetCardDescription(m_updateLabel, T("Проверяю…"));
     m_updateLabel->GetParent()->Update();
-    const Update::Result result = Update::Check(m_edit.GetBool("update_beta", false));
+    const bool beta = m_edit.GetBool("update_beta", false);
     const std::wstring folder = m_folder.ToStdWstring();
-    Update::State state = Update::Load(folder);
-    Update::Apply(state, result, true);
-    if (Update::NewerKnown(state)) {
-        // Seen here: the engine does not tell about it by the clock again - only reminds in 3 days (Update::RemindDue);
-        // its note right after this check counts as the first one.
-        if (state.notified != state.latest) state.notifiedTimes = 0;
-        state.notified = state.latest;
-        state.notifiedAt = Update::NowMs();
-    }
-    if (!Update::Save(folder, state))
-        SetStatus(T("Не удалось записать update.json в папку приложения"), true);
-    // The answer also comes as a note by the flag, as in FluentClipper.
-    if (HWND engine = Engine::Find(m_folder, m_enginePid))
-        Engine::UpdateChecked(engine);
-    SetCardDescription(m_updateLabel, UpdateText(state));
-    button->SetText(UpdateButtonText());
-    button->Enable(true);
-    // The card may have grown: its page lays out again (m_page is the page being built, not this one).
-    for (wxWindow* w = m_updateLabel; w; w = w->GetParent())
-        if (wxScrolledWindow* page = wxDynamicCast(w, wxScrolledWindow))
-        {
-            page->Layout();
-            page->FitInside();
-            break;
-        }
+    auto alive = m_alive;
+    wxWeakRef<FluentButton> weakButton(button);
+    std::thread([this, alive, weakButton, beta, folder] {
+        const Update::Result result = Update::Check(beta);
+        if (!alive->load(std::memory_order_acquire))
+            return;
+        CallAfter([this, alive, weakButton, result, folder] {
+            if (!alive->load(std::memory_order_acquire))
+                return;
+            m_checkingUpdate = false;
+            Update::State state = Update::Load(folder);
+            Update::Apply(state, result, true);
+            if (Update::NewerKnown(state))
+            {
+                // Seen here: the engine does not tell about it by the clock again - only reminds in 3 days (Update::RemindDue);
+                // its note right after this check counts as the first one.
+                if (state.notified != state.latest) state.notifiedTimes = 0;
+                state.notified = state.latest;
+                state.notifiedAt = Update::NowMs();
+            }
+            if (!Update::Save(folder, state))
+                SetStatus(T("Не удалось записать update.json в папку приложения"), true);
+            // The answer also comes as a note by the flag, as in FluentClipper.
+            if (HWND engine = Engine::Find(m_folder, m_enginePid))
+                Engine::UpdateChecked(engine);
+            SetCardDescription(m_updateLabel, UpdateText(state));
+            if (FluentButton* btn = weakButton.get())
+            {
+                btn->SetText(UpdateButtonText());
+                btn->Enable(true);
+            }
+            RefreshRulesLabel();
+            // Engine refreshes rules-github.json asynchronously right after UpdateChecked: update the label again shortly.
+            m_rulesRefreshTimer.StartOnce(1500);
+            for (wxWindow* w = m_updateLabel; w; w = w->GetParent())
+                if (wxScrolledWindow* page = wxDynamicCast(w, wxScrolledWindow))
+                {
+                    page->Layout();
+                    page->FitInside();
+                    break;
+                }
+        });
+    }).detach();
 }
 
 void SettingsFrame::FinishPage()
@@ -3363,12 +3659,16 @@ bool SettingsFrame::Apply(bool reopen)
                 // (main.cpp, --replace-pid): before, this one closed first, and for half a second to a second there was
                 // no window at all (Dmitry, 11.10.2026: "так долго перерисовывается"). Its place now, for the new one.
                 SavePlacement();
-                wxString command = wxString(GetCommandLineW());
-                command += wxString::Format(" --section=%d --replace-pid=%lu", m_section, GetCurrentProcessId());
+                wchar_t selfExe[MAX_PATH * 2] = {};
+                GetModuleFileNameW(nullptr, selfExe, (DWORD)std::size(selfExe));
+                std::wstring line = std::wstring(L"\"") + selfExe + L"\" --settings --section=" +
+                                    std::to_wstring(m_section) + L" --replace-pid=" +
+                                    std::to_wstring(GetCurrentProcessId());
+                if (m_enginePid)
+                    line += L" --engine-pid=" + std::to_wstring(m_enginePid);
                 STARTUPINFOW si = { sizeof(si) };
                 PROCESS_INFORMATION pi = {};
-                std::wstring line = command.ToStdWstring();
-                if (CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
+                if (CreateProcessW(selfExe, line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
                 {
                     AllowSetForegroundWindow(pi.dwProcessId); // the new window comes up over this one
                     CloseHandle(pi.hThread);
@@ -3390,7 +3690,7 @@ bool SettingsFrame::Apply(bool reopen)
     const long state = Engine::GetState(m_engine);
     if (m_edit.GetBool("isMonitorAdmin", false) && CanElevateSelf() && state && !(state & Engine::StateElevated) &&
         !m_enginePid)
-        return RestartElevated();
+        return RestartElevated(!reopen);
     // Autostart again also when the administrator mode changed: the engine's state after the reload is already the new
     // mode's and looked right, and the other way (the scheduler task or the Run value) stayed - an elevated start at every
     // logon with autostart shown off (review 11.10.2026).
@@ -3415,8 +3715,23 @@ bool SettingsFrame::Apply(bool reopen)
     return true;
 }
 
-bool SettingsFrame::RestartElevated()
+SettingsFrame::~SettingsFrame()
 {
+    m_alive->store(false, std::memory_order_release);
+    m_startPollTimer.Stop();
+    m_elevatePollTimer.Stop();
+    m_rulesRefreshTimer.Stop();
+    if (m_elevateOldProcess)
+    {
+        CloseHandle(m_elevateOldProcess);
+        m_elevateOldProcess = nullptr;
+    }
+}
+
+bool SettingsFrame::RestartElevated(bool closeWhenDone)
+{
+    if (m_elevateStage != 0)
+        return false;
     if (!AskFluent(this,
                    T("Чтобы работать в приложениях, запущенных от имени администратора, FluentSwitcher перезапустится "
                      "с правами администратора. Windows спросит разрешения один раз: дальше приложение запускается "
@@ -3429,30 +3744,77 @@ bool SettingsFrame::RestartElevated()
         return false;
     }
     // The engine goes; the new one, as administrator, takes the autostart wish with it: with the rights it
-    // can make the scheduler task.
+    // can make the scheduler task. Non-blocking poll via wxTimer so the UI never freezes.
     DWORD pid = 0;
     GetWindowThreadProcessId(m_engine, &pid);
-    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (m_elevateOldProcess)
+        CloseHandle(m_elevateOldProcess);
+    m_elevateOldProcess = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    m_elevateCloseWhenDone = closeWhenDone;
+    m_elevateWantLogging = m_logging;
+    m_elevateWantEnabled = m_enabled;
     Engine::Quit(m_engine);
-    if (process)
+    m_elevateStage = 1;
+    m_elevateTicks = 0;
+    m_elevatePollTimer.Start(80);
+    return false; // FinishElevate completes async (and closes window if OK was pressed)
+}
+
+void SettingsFrame::PollElevateStep()
+{
+    m_elevateTicks++;
+    if (m_elevateStage == 1)
     {
-        WaitForSingleObject(process, 5000);
-        CloseHandle(process);
+        const bool exited = !m_elevateOldProcess ||
+                            WaitForSingleObject(m_elevateOldProcess, 0) == WAIT_OBJECT_0 ||
+                            m_elevateTicks >= 62; // ~5 s
+        if (!exited)
+            return;
+        if (m_elevateOldProcess)
+        {
+            CloseHandle(m_elevateOldProcess);
+            m_elevateOldProcess = nullptr;
+        }
+        m_elevatePollTimer.Stop();
+        m_elevateResult = Engine::Start(m_folder, m_autostart ? "/set-autostart=1" : "/set-autostart=0", true);
+        if (!m_elevateResult)
+            Engine::Start(m_folder, "/no-elevate"); // No to Windows: back as it was, without asking again
+        m_elevateStage = 2;
+        m_elevateTicks = 0;
+        m_elevatePollTimer.Start(80);
+        return;
     }
-    bool elevated = Engine::Start(m_folder, m_autostart ? "/set-autostart=1" : "/set-autostart=0", true);
-    if (!elevated)
-        Engine::Start(m_folder, "/no-elevate"); // No to Windows: back as it was, without asking again
-    for (int wait = 0; wait < 50 && !Engine::Find(m_folder, 0); wait++)
-        wxMilliSleep(100);
+    if (m_elevateStage == 2)
+    {
+        if (!Engine::Find(m_folder, 0) && m_elevateTicks < 62) // ~5 s (total up to 10 s)
+            return;
+        m_elevatePollTimer.Stop();
+        m_elevateStage = 0;
+        FinishElevate(m_elevateResult);
+    }
+}
+
+void SettingsFrame::FinishElevate(bool elevated)
+{
+    m_engine = Engine::Find(m_folder, 0);
+    if (m_engine)
+    {
+        const long st = Engine::GetState(m_engine);
+        if (m_elevateWantLogging != ((st & Engine::StateLogging) != 0))
+            Engine::SetLogging(m_engine, m_elevateWantLogging);
+        if (elevated && m_elevateWantEnabled != ((st & Engine::StateEnabled) != 0))
+            Engine::SetEnabled(m_engine, m_elevateWantEnabled);
+    }
     m_state = 0;
     RefreshEngine();
     if (!elevated)
     {
         SetStatus(T("Windows не дала прав администратора: FluentSwitcher запущен без них и выключен"), true);
-        return false;
+        return;
     }
     SetStatus(T("FluentSwitcher перезапущен с правами администратора"), false);
-    return true;
+    if (m_elevateCloseWhenDone)
+        Close();
 }
 
 void SettingsFrame::SetStatus(const wxString& text, bool warning)

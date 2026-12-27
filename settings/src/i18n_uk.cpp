@@ -817,6 +817,8 @@ const std::unordered_map<std::string, const char*>& UkrainianTexts()
           "Як у московському метро: Obyavlenie" },
         { "Как в загранпаспорте: Obieiavlenie",
           "Як у закордонному паспорті: Obieiavlenie" },
+        { "Не удалось перехватить клавиши – попробуйте еще раз",
+          "Не вдалося перехопити клавіші – спробуйте ще раз" },
     };
     return table;
 }

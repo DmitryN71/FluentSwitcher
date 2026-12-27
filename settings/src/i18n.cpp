@@ -683,6 +683,7 @@ const std::unordered_map<std::string, const char*>& English()
         { "Как в Википедии: Obyavleniye", "As in Wikipedia: Obyavleniye" },
         { "Как в московском метро: Obyavlenie", "As in the Moscow Metro: Obyavlenie" },
         { "Как в загранпаспорте: Obieiavlenie", "As in a passport: Obieiavlenie" },
+        { "Не удалось перехватить клавиши – попробуйте еще раз", "Could not capture keys – try again" },
     };
     return table;
 }

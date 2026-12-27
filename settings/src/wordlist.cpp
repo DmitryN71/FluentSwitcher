@@ -377,7 +377,10 @@ public:
         ApplyDwm(this, false, &g.bg);
         const int pad = FromDIP(20);
         for (const wxString& w : m_words)
+        {
             m_forms.push_back(Forms(w));
+            m_swapTips.push_back(SwapTipFor(m_forms.back()));
+        }
 
         wxStaticText* text = FluentText(this, wxString(), 10, g.text);
         SetWrappedLabel(text, about, FromDIP(520));
@@ -502,6 +505,13 @@ private:
         return m_kind == WordKind::Caps || m_kind == WordKind::Programs ? wxArrayString() : OtherForms(word, m_layouts);
     }
 
+    wxString SwapTipFor(const wxArrayString& forms) const
+    {
+        if (m_kind != WordKind::Always || forms.empty())
+            return wxString();
+        return wxString::Format(T("Наоборот: %s"), Direction(forms[0], Forms(forms[0])));
+    }
+
     // The word of the list that `word` repeats (*covered false) or that has it as its other form or covers it (true);
     // -1 - none.
     int Find(const wxString& word, bool* covered) const
@@ -574,6 +584,7 @@ private:
             }
             m_words.Add(kept);
             m_forms.push_back(Forms(kept));
+            m_swapTips.push_back(SwapTipFor(m_forms.back()));
             m_fresh.Add(kept);
             added.Add(m_kind == WordKind::Always && !m_forms.back().empty()
                           ? Direction(kept, m_forms.back())
@@ -595,6 +606,7 @@ private:
         const wxString word = m_words[index];
         m_words.RemoveAt(index);
         m_forms.erase(m_forms.begin() + index);
+        m_swapTips.erase(m_swapTips.begin() + index);
         const int learned = m_learned.Index(word);
         if (learned != wxNOT_FOUND)
             m_learned.RemoveAt(learned);
@@ -613,6 +625,7 @@ private:
             m_learned.RemoveAt(learned); // the user's own now
         m_words[index] = other;
         m_forms[index] = Forms(other);
+        m_swapTips[index] = SwapTipFor(m_forms[index]);
         if (const int fresh = m_fresh.Index(word); fresh != wxNOT_FOUND)
             m_fresh[fresh] = other; // stays where it was
         m_done = wxString::Format(T("Теперь %s"), Direction(other, m_forms[index]));
@@ -644,7 +657,7 @@ private:
             if (m_kind == WordKind::Always && !m_forms[i].empty())
             {
                 row.typed = Join(m_forms[i]);
-                row.swapTip = wxString::Format(T("Наоборот: %s"), Direction(m_forms[i][0], Forms(m_forms[i][0])));
+                row.swapTip = m_swapTips[i];
             }
             else if (m_kind == WordKind::Never && !m_forms[i].empty())
             {
@@ -713,6 +726,7 @@ private:
     std::vector<HKL> m_layouts;
     wxArrayString m_words, m_learned;
     std::vector<wxArrayString> m_forms; // of each word: its text in the other layouts
+    std::vector<wxString> m_swapTips;   // cached "Наоборот: ..." tooltip for Always rows
     wxArrayString m_fresh;              // the words added in this dialog, in the order added (Refill: on top)
     TextField* m_field = nullptr;
     wxStaticText* m_hint = nullptr;

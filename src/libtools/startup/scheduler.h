@@ -124,7 +124,7 @@ namespace Startup
 			IFH_RET(pSettings->get_DisallowStartIfOnBatteries(&fDisallowStartIfOnBatteries));
 
 			VARIANT_BOOL fStopIfGoingOnBatteries;
-			IFH_RET(pSettings->get_DisallowStartIfOnBatteries(&fStopIfGoingOnBatteries));
+			IFH_RET(pSettings->get_StopIfGoingOnBatteries(&fStopIfGoingOnBatteries));
 
 			CAuto_Bstr bsTimeLimit;
 			IFH_RET(pSettings->get_ExecutionTimeLimit(&bsTimeLimit));

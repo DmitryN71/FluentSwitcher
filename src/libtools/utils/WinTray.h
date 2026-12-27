@@ -63,6 +63,7 @@ private:
 	void AddAgain() {
 		if (!nid.hIcon) return;
 		const bool added = Shell_NotifyIcon(NIM_ADD, &nid) != FALSE;
+		m_iconPending = !added;
 		LOG_ANY("tray: the taskbar was created again, the icon added again: {}", added);
 	}
 
@@ -84,6 +85,7 @@ private:
 	}
 
 	static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+		if (!Inst) return DefWindowProc(hwnd, uMsg, wParam, lParam);
 		switch (uMsg) {
 		case WM_TRAYICON: {
 			if (lParam == WM_RBUTTONUP) {
@@ -264,7 +266,15 @@ public:
 	}
 	~WinTray() {
 		DeleteIcon();
-		if (listener) DestroyWindow(listener);
+		if (listener) {
+			DestroyWindow(listener);
+			listener = nullptr;
+		}
+		if (hwnd) {
+			DestroyWindow(hwnd);
+			hwnd = nullptr;
+		}
+		if (Inst == this) Inst = nullptr;
 	}
 
 	void SetIcon(HICON icon) {
@@ -301,6 +311,8 @@ public:
 	}
 	void DeleteIcon() {
 		Shell_NotifyIcon(NIM_DELETE, &nid); // Remove icon from tray
+		nid.hIcon = nullptr;
+		m_iconPending = false;
 	}
 
 };

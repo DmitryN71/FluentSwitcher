@@ -6,6 +6,7 @@
 #include "MouseFlag.h"
 #include "LayoutSound.h"
 #include "SettingsIpc.h"
+#include "SettingsWindows.h"
 #include "Update.h"
 #include "UpdateInstall.h"
 #include "RulesFile.h"
@@ -14,14 +15,18 @@
 
 void WriteJournalLine(const std::string& utf8); // WorkerImplement.cpp: строка журнала автопереключения - в файл
 
-void StartGui() {
+void StartGui(std::function<void()> onExit = {}) {
 
 	// Служебное окно + таймеры
 	WinTimer timer;
-	g_guiHandle = timer.GetHandler();
+	const HWND guiHwnd = timer.GetHandler();
+	g_guiHandle.store(guiHwnd, std::memory_order_release);
+	struct ClearGuiHandle {
+		~ClearGuiHandle() { g_guiHandle.store(nullptr, std::memory_order_release); }
+	} clearGuiHandle;
 
 	// Команды окна настроек (SettingsIpc.h).
-	SettingsIpc::AllowFromNormalPrograms(g_guiHandle);
+	SettingsIpc::AllowFromNormalPrograms(guiHwnd);
 	SettingsIpc::CapsLockOffNow(); // CapsLock выключен в настройках, а горит с прошлого раза
 	timer.AnswerHandler([](UINT msg, WPARAM wParam, LPARAM) { return SettingsIpc::Handle(msg, wParam); });
 
@@ -118,6 +123,7 @@ void StartGui() {
 	using ListWord = std::pair<const char*, std::wstring>;
 	auto saveWords = [&](const std::vector<ListWord>& words) {
 		cfg_details::ApplyGuiConfig();
+		SettingsIpc::RebuildKeyHoldTablesFromGui();
 		auto lists = [](ProgramConfig& c, std::string_view name) -> std::pair<std::map<std::string, int>*, std::vector<std::string>*> {
 			if (name == "two_caps_exceptions") return { &c.two_caps_undo, &c.two_caps_exceptions };
 			if (name == "autoswitch_exceptions") return { &c.autoswitch_undo, &c.autoswitch_exceptions };
@@ -173,6 +179,7 @@ void StartGui() {
 	bool taskbarDark = FluentMenu::TaskbarDark();
 	trayIcon.TrayHandler().OnSettingChange([&] {
 		mouseFlag.WatchSettings();
+		trayIcon.OnDisplayChange();
 		const bool now = FluentMenu::TaskbarDark();
 		if (now == taskbarDark) return;
 		taskbarDark = now;
@@ -217,6 +224,7 @@ void StartGui() {
 	auto loadRules = [&] {
 		rules.downloaded = conf_get_unsafe()->update_rules;
 		const auto l = RulesFile::Load(folder, rules.downloaded, FS_VERSION);
+		SettingsIpc::RebuildKeyHoldTablesFromGui();
 		for (const auto& n : l.notes) LOG_WARN("rules: {} - not taken", LogPlain(n));
 		LOG_ANY("rules: {}{}{}, {} added, {} removed, {} left out", RulesFile::SourceName(l.source),
 		        l.version.empty() ? "" : " ", LogPlain(l.version), l.added, l.removed, l.skipped.size());
@@ -228,9 +236,9 @@ void StartGui() {
 		rules.busy = true;
 		// Беты и "Обновляться до бета-версий" - rules-beta.json: новые правила - сначала им.
 		const bool beta = conf_get_unsafe()->update_beta || RulesFile::IsBeta(FS_VERSION);
-		std::thread([hwnd = g_guiHandle, folder, beta] {
-			auto* result = new RulesFile::Refreshed(RulesFile::Refresh(folder, FS_VERSION, {}, beta));
-			if (!PostMessageW(hwnd, WM_RulesResult, 0, (LPARAM)result)) delete result;
+		std::thread([hwnd = g_guiHandle.load(std::memory_order_acquire), folder, beta] {
+			auto* result = new RulesFile::Refreshed(RulesFile::Refresh(folder, FS_VERSION, {}, beta, false));
+			if (!hwnd || !PostMessageW(hwnd, WM_RulesResult, 0, (LPARAM)result)) delete result;
 		}).detach();
 	};
 	timer.CycleTimer([&] {
@@ -283,9 +291,9 @@ void StartGui() {
 		}
 		updates.lastTry = now;
 		updates.busy = true;
-		std::thread([hwnd = g_guiHandle, beta = conf_get_unsafe()->update_beta] {
+		std::thread([hwnd = g_guiHandle.load(std::memory_order_acquire), beta = conf_get_unsafe()->update_beta] {
 			auto* result = new Update::Result(Update::Check(beta));
-			if (!PostMessageW(hwnd, WM_UpdateResult, 0, (LPARAM)result)) delete result;
+			if (!hwnd || !PostMessageW(hwnd, WM_UpdateResult, 0, (LPARAM)result)) delete result;
 		}).detach();
 	}, 60 * 1000);
 	// Уведомление у флага о том, что нашла проверка. Само по себе - только о новой версии, один раз на версию
@@ -299,7 +307,7 @@ void StartGui() {
 			const bool installable = !(Update::Installed(folder) ? state.setup.url : state.zip.url).empty();
 			const auto text = StrUtils::Convert(std::string(installable ? LOC("Click to update") : LOC("Click to open the download page")));
 			const bool shown = installable
-				? trayIcon.Notify(title, text, [] { PostMessageW(g_guiHandle, WM_UpdateStart, 0, 0); })
+				? trayIcon.Notify(title, text, [] { PostGuiMessage(WM_UpdateStart, 0, 0); })
 				: trayIcon.Notify(title, text, [page = state.page] { OpenAsUser(page); });
 			LOG_ANY("update: {} about {} shown {}", reminder ? "reminder" : "note", LogPlain(state.latest), shown);
 			if (shown)
@@ -317,7 +325,7 @@ void StartGui() {
 	auto showUpdateHint = [&](const Update::State& state) {
 		if (!Update::NewerKnown(state)) return trayIcon.SetUpdate({}, nullptr);
 		const bool installable = !(Update::Installed(folder) ? state.setup.url : state.zip.url).empty();
-		trayIcon.SetUpdate(state.latest, installable ? std::function<void()>([] { PostMessageW(g_guiHandle, WM_UpdateStart, 0, 0); })
+		trayIcon.SetUpdate(state.latest, installable ? std::function<void()>([] { PostGuiMessage(WM_UpdateStart, 0, 0); })
 		                                             : std::function<void()>([page = state.page] { OpenAsUser(page); }));
 	};
 	showUpdateHint(Update::Load(folder));
@@ -383,17 +391,44 @@ void StartGui() {
 			}
 
 			if (msg == WM_UpdateStart) {
-				// Обновить сейчас (щелчок по уведомлению, "Обновить" в окне настроек): скачать и поставить в своём потоке.
+				// Обновить сейчас (щелчок по уведомлению, "Обновить" в окне настроек): в своём потоке заново спросить GitHub
+				// API (не доверяя URL/SHA-256 из update.json, который может переписать обычный процесс при админ-движке),
+				// затем скачать и поставить.
 				if (updates.installing) return 0;
 				const auto state = Update::Load(folder);
 				if (!Update::NewerKnown(state)) return 0;
 				updates.installing = true;
+				const bool beta = conf_get_unsafe()->update_beta;
 				LOG_ANY("update: installing {}, {}", LogPlain(state.latest), Update::Installed(folder) ? "the installer" : "the zip");
 				trayIcon.Notify(StrUtils::Convert(std::vformat(LOC("Updating FluentSwitcher to {}"), std::make_format_args(state.latest))),
 				                StrUtils::Convert(std::string(LOC("FluentSwitcher will restart by itself"))), nullptr);
-				std::thread([hwnd = g_guiHandle, state, folder] {
-					auto* result = new Update::Installing(Update::Install(state, folder));
-					if (!PostMessageW(hwnd, WM_UpdateDone, 0, (LPARAM)result)) delete result;
+				std::thread([hwnd = g_guiHandle.load(std::memory_order_acquire), folder, beta] {
+					auto* result = new Update::Installing();
+					const Update::Result fresh = Update::Check(beta);
+					if (!fresh.ok) {
+						result->error = "can't verify the release on GitHub: " + fresh.error;
+					}
+					else if (!Update::IsNewer(fresh.latest, FS_VERSION)) {
+						result->error = "the GitHub release (" + fresh.latest + ") is not newer than " + std::string(FS_VERSION);
+					}
+					else {
+						Update::State verified;
+						verified.latest = fresh.latest;
+						verified.page = fresh.page;
+						verified.setup = fresh.setup;
+						verified.zip = fresh.zip;
+						*result = Update::Install(verified, folder, [] {
+							std::vector<DWORD> pids;
+							SettingsWindows::CloseAll(&pids);
+							for (DWORD pid : pids) {
+								if (HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid)) {
+									WaitForSingleObject(h, 2000);
+									CloseHandle(h);
+								}
+							}
+						});
+					}
+					if (!hwnd || !PostMessageW(hwnd, WM_UpdateDone, 0, (LPARAM)result)) delete result;
 				}).detach();
 				return 0;
 			}
@@ -568,6 +603,7 @@ void StartGui() {
 				const bool on = g_enabled.IsEnabled();
 				conf_gui()->enabled = on;
 				saveMerged([on](ProgramConfig& disk) { disk.enabled = on; }, true);
+				if (on) SettingsIpc::CapsLockOffNow();
 				LOG_ANY("enabled {}: kept for the next start", on);
 				return 0;
 			}
@@ -592,8 +628,10 @@ void StartGui() {
 					LOG_WARN("rules: {}", LogPlain(result->error));
 					return 0;
 				}
+				const bool applied = RulesFile::ApplyRefreshed(*result, folder, conf_get_unsafe()->update_rules);
+				if (applied) SettingsIpc::RebuildKeyHoldTablesFromGui();
 				LOG_ANY("rules: got {} from GitHub{}, {} left out", LogPlain(result->version),
-				        result->changed ? ", taken" : ", the same", result->skipped);
+				        applied ? ", taken" : ", not changed", result->skipped);
 				return 0;
 			}
 
@@ -601,6 +639,7 @@ void StartGui() {
 				// Раскладку добавили в Windows, пока мы работаем.
 				if (wParam && !conf_gui()->layouts_info.HasLayout((HKL)wParam)) {
 					SyncLayouts();
+					SettingsIpc::RebuildKeyHoldTablesFromGui();
 				}
 				trayIcon.Update((HKL)wParam);
 				caretFlag.OnLayout((HKL)wParam);
@@ -620,5 +659,7 @@ void StartGui() {
 		::TranslateMessage(&msg);
 		::DispatchMessage(&msg);
 	}
+	g_guiHandle.store(nullptr, std::memory_order_release);
+	if (onExit) onExit(); // остановить хуки CoreWorker до разрушения локальных объектов StartGui()
 	if (fixCountsChanged) saveMerged([](ProgramConfig&) {}, true); // выход: счёт за последнюю минуту не терять
 }

@@ -81,7 +81,7 @@ private: inline static HookerKeyboard hookerKeyb;
 	}
 
 	// Смена рабочего стола (UAC / Secure Desktop, Ctrl+Alt+Del, экран блокировки): пока там были, хук клавиш не работал -
-	// сбросить состояние клавиш и проверить, не просочился ли CapsLock при capslock_off.
+	// сбросить состояние клавиш, очистить очередь KeyHold (чтобы старые нажатия не вывалились после возврата) и проверить CapsLock.
 	static void CALLBACK WinEventProc_SwitchDesk(
 		HWINEVENTHOOK,
 		DWORD,
@@ -93,15 +93,17 @@ private: inline static HookerKeyboard hookerKeyb;
 	) {
 		LOG_ANY("hook: desktop switch");
 		hookerKeyb = {};
-		KeyHold::ForgetRemaps();
+		KeyHold::AbortAll();
+		KeyHold::InvalidateCanHoldCache();
 		Worker()->PostMsg(Message_ClearWorlds{});
-		if (g_guiHandle) PostMessageW(g_guiHandle, WM_CapsLockNotif, 1, 0);
+		PostGuiMessage(WM_CapsLockNotif, 1, 0);
 	}
 
 
 	static void CALLBACK WinEventProc(HWINEVENTHOOK hWinEventHook, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime) {
 		KeyHold::current = 0;   // другое окно: исправлять придержанное нельзя,
 		KeyHold::caretMoves++; // а печатающееся исправление ушло бы туда
+		KeyHold::InvalidateCanHoldCache();
 		KeyHold::ForegroundIn(); // обычно слово заново, но 1 свежая буква <= 150 мс может быть в Listary (GitHub #3)
 		Worker()->PostMsg(Message_ChangeForeg{ hwnd });
 		RemoteDesktop::inFront = IsRemoteWindow(hwnd);
@@ -168,22 +170,25 @@ private:
 			if (wParam == WM_MOUSEMOVE) {
 				// nothing
 			}
+			else if (wParam == WM_MOUSEWHEEL || wParam == WM_MOUSEHWHEEL) {
+				// Прокрутка не перемещает текстовый курсор: не сбрасываем слово и не ставим m_autoWord.moved,
+				// но отмечаем время (чтобы Ctrl+колесо не срабатывало как одиночный Ctrl) и обновляем флажок у каретки
+				// (в PowerPoint текст уезжает при прокрутке, CaretFlag.h).
+				hookerKeyb.last_mouse_click_time.SetToNow();
+				CaretMark();
+				CaretFlagPoke(80, false);
+			}
 			else {
 				hookerKeyb.last_mouse_click_time.SetToNow();
 				KeyHold::ResetWord(); // курсор мог переехать: слово уже не то
 				// Щелчок, пока движок решает: курсор уже в другом месте - исправлять придержанное слово нельзя (стёрлось бы
 				// не то); нажатия всё равно уйдут, когда движок ответит.
-				if (wParam != WM_MOUSEWHEEL && wParam != WM_MOUSEHWHEEL) {
-					KeyHold::current = 0;
-					KeyHold::caretMoves++; // и печатающееся исправление - бросить
-				}
-				// И после прокрутки (буфер очищен, а каретка там же): дописанное дальше - кусок слова, как после щелчка.
+				KeyHold::current = 0;
+				KeyHold::caretMoves++; // и печатающееся исправление - бросить
 				Worker()->PostMsg(Message_ClearWorlds{ .click = true });
-				// Где была каретка до щелчка или прокрутки (флажок в PowerPoint: сдвинулась ли она от них, CaretFlag.h). При
-				// прокрутке PowerPoint свою каретку не двигает - текст уезжает, флажок стоял на месте (Дмитрий, 11.10.2026).
-				if (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN || wParam == WM_MOUSEWHEEL || wParam == WM_MOUSEHWHEEL)
+				if (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN)
 					CaretMark();
-				// Щелчок или прокрутка двигают каретку. Отпустили левую - курсор могли поставить в поле: в режиме
+				// Щелчок двигает каретку. Отпустили левую - курсор могли поставить в поле: в режиме
 				// "ненадолго" флажок показывается и от этого (браузеры о фокусе внутри страницы Windows не сообщают).
 				CaretFlagPoke(80, wParam == WM_LBUTTONUP);
 			}

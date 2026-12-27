@@ -17,7 +17,7 @@ static constexpr wchar_t kUnfinished = L'…';
 // журнала (Journal), а не потерять (ревью 11.10.2026).
 static void PostWord(UINT msg, const std::wstring& word) {
     auto* copy = new std::wstring(word);
-    if (!PostMessageW(g_guiHandle, msg, 0, (LPARAM)copy)) delete copy;
+    if (!PostGuiMessage(msg, 0, (LPARAM)copy)) delete copy;
 }
 
 void WorkerImplement::ProcessKeyMsg(const Message_KeyType& keyData) {
@@ -250,26 +250,45 @@ IUIAutomation* Uia() {
     return uia;
 }
 
+// Короткоживущий кэш элемента UIA в фокусе (только рабочий поток): IsPasswordUia и HasSelectionUia идут подряд в
+// одном цикле переключения, поэтому не делаем два кросс-процессных COM-запроса GetFocusedElement.
+struct UiaFocusCache {
+    CComPtr<IUIAutomationElement> el;
+    HWND fg = nullptr;
+    ULONGLONG at = 0;
+};
+UiaFocusCache& FocusCache() {
+    static UiaFocusCache cache;
+    return cache;
+}
+CComPtr<IUIAutomationElement> FocusedUiaElement() {
+    IUIAutomation* uia = Uia();
+    CComPtr<IUIAutomationElement> el;
+    if (uia && SUCCEEDED(uia->GetFocusedElement(&el))) return el;
+    return {};
+}
+
 // Поле пароля там, где оно не окно Edit (браузеры, программы на Electron, WinUI): UI Automation, IsPassword у
 // элемента в фокусе. Спрашиваем, только когда уже решили переключать, - это поход в чужую программу.
 bool IsPasswordUia() {
-    IUIAutomation* uia = Uia();
-    CComPtr<IUIAutomationElement> el;
+    auto& cache = FocusCache();
+    cache.el = FocusedUiaElement();
+    cache.fg = GetForegroundWindow();
+    cache.at = GetTickCount64();
     BOOL password = FALSE;
-    return uia && SUCCEEDED(uia->GetFocusedElement(&el)) && el && SUCCEEDED(el->get_CurrentIsPassword(&password)) &&
-        password;
+    const bool isPwd = cache.el && SUCCEEDED(cache.el->get_CurrentIsPassword(&password)) && password;
+    if (isPwd) cache.el.Release();
+    return isPwd;
 }
 
 // После щелчка или стрелок в том же окне: перед набранным словом в поле в фокусе не буква - слово набрано с начала
 // (AutoSwitch::StartedAfterBoundary: 1 - да, 0 - нет, -1 - не узнать: поле ещё не показало набранного). -2 - поле не
 // скажет совсем (не отдаёт текста): в этом слове не спрашивать снова - с придержанными клавишами (ревью 1.5.19).
 int StartedAfterBoundary(const std::wstring& typed) {
-    IUIAutomation* uia = Uia();
-    CComPtr<IUIAutomationElement> el;
+    CComPtr<IUIAutomationElement> el = FocusedUiaElement();
     std::wstring before;
     bool atStart = false;
-    if (!uia || FAILED(uia->GetFocusedElement(&el)) || !el ||
-        !FieldText::BeforeCaret(el, (int)typed.size() + 8, before, atStart))
+    if (!el || !FieldText::BeforeCaret(el, (int)typed.size() + 8, before, atStart))
         return -2;
     return AutoSwitch::StartedAfterBoundary(before, typed, atStart);
 }
@@ -282,9 +301,16 @@ bool IsConsole() { return KeyHold::IsConsoleWindow(GetForegroundWindow()); }
 // встроенного автодополнения выделением нет, не спрашиваем UIA (GitHub #4).
 std::optional<bool> HasSelectionUia(const std::wstring& typed, bool checkAllRanges = false) {
     if (IsConsole()) return std::nullopt;
-    IUIAutomation* uia = Uia();
+    auto& cache = FocusCache();
     CComPtr<IUIAutomationElement> el;
-    if (!uia || FAILED(uia->GetFocusedElement(&el)) || !el) return std::nullopt;
+    if (cache.el && cache.fg == GetForegroundWindow() && GetTickCount64() - cache.at < 200) {
+        el = std::move(cache.el);
+    }
+    else {
+        cache.el.Release();
+        el = FocusedUiaElement();
+    }
+    if (!el) return std::nullopt;
     return FieldText::HasSelection(el, typed, checkAllRanges);
 }
 
@@ -321,14 +347,29 @@ bool IsCodeEditor() {
 }
 }
 
-bool WorkerImplement::IsNotepad() const { return ForegroundProgram() == L"notepad.exe"; }
+bool WorkerImplement::IsNotepad() const {
+    if (ForegroundProgram() != L"notepad.exe") return false;
+    const HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    // Пауза нужна только новому XAML-Блокноту Windows 11 (NotepadTextBox / RichEditD2DPT), а не классическому Edit в Win10.
+    if (FindWindowExW(fg, nullptr, L"NotepadTextBox", nullptr) ||
+        FindWindowExW(fg, nullptr, L"RichEditD2DPT", nullptr))
+        return true;
+    if (topWndInfo2.hwnd_default) {
+        wchar_t cls[64] = {};
+        if (GetClassNameW(topWndInfo2.hwnd_default, cls, 64))
+            return _wcsicmp(cls, L"RichEditD2DPT") == 0 || _wcsicmp(cls, L"NotepadTextBox") == 0;
+    }
+    return false;
+}
 
 namespace {
 // Текст клавиш набранного [begin, end) в раскладке lay; клавиша - не один знак - пусто.
 std::wstring TailText(const CycleRevertList& list, size_t begin, size_t end, HKL lay) {
     std::wstring text;
     for (size_t i = begin; i < end; i++) {
-        auto c = InputSender::KeyText(list.KeyAt(i), lay, false);
+        const auto& k = list.KeyAt(i);
+        auto c = InputSender::KeyText(k, lay, k.is_caps);
         if (c.size() != 1) return {};
         text += c;
     }
@@ -373,13 +414,16 @@ size_t RetroBegin(const CycleRevertList& list, const std::vector<CycleRevertList
                   const std::vector<std::wstring>& exceptions, size_t selfLetters = 4, bool log = true) {
     if (tail.empty()) return list.Size();
     const std::wstring lang = Utils::GetNameForHKL_simple(lay), otherLang = Utils::GetNameForHKL_simple(other);
+    bool currentCaps = false;
+    for (size_t k = tail[0].begin; k < tail[0].end; k++) currentCaps = currentCaps || list.KeyAt(k).is_caps;
     std::vector<AutoSwitch::RetroWord> words;
     for (size_t i = 1; i < tail.size(); i++) {
         const auto& word = tail[i];
         AutoSwitch::RetroWord w{ TailText(list, word.begin, word.end, lay), TailText(list, word.begin, word.end, other) };
         bool caps = false;
         for (size_t k = word.begin; k < word.end; k++) caps = caps || list.KeyAt(k).is_caps;
-        w.sameLayout = word.lay == lay && !caps && !w.typed.empty() && !w.there.empty();
+        w.sameLayout = word.lay == lay && (!caps || currentCaps) && !w.typed.empty() && !w.there.empty();
+        w.capsLock = caps && currentCaps;
         w.fixedAfter = fixedBefore && i + 1 == tail.size();
         if (w.fixedAfter && fixedWord.begin < fixedWord.end && list.LayAt(fixedWord.end - 1) == lay)
             w.sentenceBefore = AutoSwitch::BreaksDesignation(TailText(list, fixedWord.begin, fixedWord.end, lay));
@@ -410,8 +454,8 @@ void WorkerImplement::RetypeTail(size_t begin, size_t middle, HKL first, HKL res
     const auto stop = CaretStop();
     InputSender::SendVkKeyPaced(VK_BACK, (int)(a.size() + b.size()), delay, stop);
     PauseAfterErase(); // новый Блокнот теряет первую букву, если она приходит сразу за стиранием
-    InputSender::SendKeysAsText(a, first, m_is_last_caps, delay, stop);
-    InputSender::SendKeysAsText(b, rest, m_is_last_caps, delay, stop);
+    InputSender::SendKeysAsText(a, first, m_is_last_caps, delay, stop, true);
+    InputSender::SendKeysAsText(b, rest, m_is_last_caps, delay, stop, true);
     if (stop()) LOG_ANY("retype stopped: the caret moved");
     m_cycleList.SetShiftFrom(begin, a);
     m_cycleList.SetLayFrom(begin, first);
@@ -453,7 +497,7 @@ void WorkerImplement::TwoCapsInKeys(TKeyRevert& keys, HKL to) {
         const size_t b = i;
         std::wstring w;
         for (; i < keys.size(); i++) {
-            const auto c = InputSender::KeyText(keys[i], to, false);
+            const auto c = InputSender::KeyText(keys[i], to, keys[i].is_caps);
             if (c.size() != 1 || !TwoCaps::IsLetter(c[0])) break;
             w += c;
         }
@@ -695,7 +739,7 @@ bool WorkerImplement::AutoSwitchLastWord(bool afterSpace, bool atSign) {
             if (!why && atSign && AutoSwitch::RareBeforeSign(typedAs, thereAs, frequentThere))
                 why = "a letter is a sign after a rare word there";
             // Частое короткое слово своего языка ("шт", "руб", "ул", "gb") словарь может и не знать: "5 шт" - не "5 in".
-            if (!why && AutoSwitch::FrequentAsTyped(typed, lang))
+            if (!why && AutoSwitch::FrequentAsTyped(typed, lang, there))
                 why = "a frequent short word as typed";
             // Короткое слово, которое словарь пропускает (ns - "ты", tot - "еще", "f&" - "а?"): по частоте и соседям.
             if (why && !AutoSwitch::Excepted(typed, there, exceptions) && !ruleExcept &&
@@ -726,7 +770,7 @@ bool WorkerImplement::AutoSwitchLastWord(bool afterSpace, bool atSign) {
                     if (!w)
                         w = AutoSwitch::DecideWhy(tyAs, thAs, dictionary(lay), dictionary(other), suggestions(lay),
                                                   suggestions(other), ShortWords::TrustDictionary(lang), lang);
-                    if (!w) return !AutoSwitch::FrequentAsTyped(ty, lang);
+                    if (!w) return !AutoSwitch::FrequentAsTyped(ty, lang, th);
                     if (strcmp(w, "not a word in the other layout") == 0 &&
                         (AutoSwitch::NotRussian(ty, th, lang, otherLang, spellEvenCaps, suggestions(lay)) ||
                          AutoSwitch::Implausible(ty, th, lang, otherLang, spellEvenCaps, suggestions(lay))))
@@ -858,16 +902,16 @@ bool WorkerImplement::AutoSwitchAtSign() {
     const HKL lay = CurLay();
     if (m_cycleList.WordLay(false) != lay) return false;
     const auto& last = *keys.back();
-    const std::wstring here = InputSender::KeyText(last, lay, false);
+    const std::wstring here = InputSender::KeyText(last, lay, last.is_caps);
     bool sign = false;
     for (HKL other : cfg->layouts_info.EnabledLayouts()) {
         if (other == lay) continue;
-        const std::wstring there = InputSender::KeyText(last, other, false);
+        const std::wstring there = InputSender::KeyText(last, other, last.is_caps);
         sign = sign || (there.size() == 1 && there != here && wcschr(L".,;:?!\"'", there[0]));
     }
     if (!sign) return false;
     std::wstring typed;
-    for (auto* key : keys) typed += InputSender::KeyText(*key, lay, false);
+    for (auto* key : keys) typed += InputSender::KeyText(*key, lay, key->is_caps);
     // Набранное - слово или начало слова своего языка: оно, скорее, ещё пишется ("шаб" - "шаблон", хотя там "if,").
     // Для ПРОПИСНЫХ - как с заглавной ("РЕЕЗЖ" - "HTTP:": словарь Windows любые прописные считает словом).
     const std::wstring core = AutoSwitch::Letters(typed).core;
@@ -1074,19 +1118,26 @@ void WorkerImplement::Journal(const char* what, const std::wstring& from, const 
     // Пишет файл поток окна (gui2/main.cpp, WriteJournalLine): здесь, пока хук держит нажатия, диск (и антивирус на нём)
     // не ждём. Строка - с временем и программой этой минуты.
     auto* utf8 = new std::string(StrUtils::Convert(line));
-    if (!PostMessageW(g_guiHandle, WM_JournalLine, 0, (LPARAM)utf8)) delete utf8;
+    if (!PostGuiMessage(WM_JournalLine, 0, (LPARAM)utf8)) delete utf8;
 }
 
 void WriteJournalLine(const std::string& utf8) {
     namespace fs = std::filesystem;
-    std::error_code ec;
-    const fs::path dir = PathUtils::GetPath_folder_noLower2() / L"log";
-    fs::create_directories(dir, ec);
-    const fs::path file = dir / L"autoswitch.log";
-    if (fs::exists(file, ec) && fs::file_size(file, ec) > 1024 * 1024) // больше мегабайта - в старый, начать заново
-        fs::rename(file, dir / L"autoswitch.old.log", ec);
-    std::ofstream out(file, std::ios::binary | std::ios::app);
-    out.write(utf8.data(), (std::streamsize)utf8.size());
+    auto tryDir = [&](const fs::path& dir) {
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        const fs::path file = dir / L"autoswitch.log";
+        if (fs::exists(file, ec) && fs::file_size(file, ec) > 1024 * 1024) // больше мегабайта - в старый, начать заново
+            fs::rename(file, dir / L"autoswitch.old.log", ec);
+        std::ofstream out(file, std::ios::binary | std::ios::app);
+        if (!out) return false;
+        out.write(utf8.data(), (std::streamsize)utf8.size());
+        return (bool)out;
+    };
+    if (tryDir(PathUtils::GetPath_folder_noLower2() / L"log")) return;
+    wchar_t local[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) > 0)
+        tryDir(fs::path(local) / L"FluentSwitcher" / L"log");
 }
 
 void WorkerImplement::RememberSwitch(const std::wstring& typed, const std::wstring& there) {
@@ -1142,8 +1193,8 @@ std::optional<WorkerImplement::HandFix> WorkerImplement::TakeHandFix(bool tailOn
     if (keys.empty()) return std::nullopt;
     HandFix fix;
     for (auto* key : keys) {
-        fix.typed += InputSender::KeyText(*key, lay, false);
-        fix.fixed += InputSender::KeyText(*key, next, false);
+        fix.typed += InputSender::KeyText(*key, lay, key->is_caps);
+        fix.fixed += InputSender::KeyText(*key, next, key->is_caps);
     }
     fix.lang = Utils::GetNameForHKL_simple(lay);
     // Только что отменённое автопереключение исправляют снова ("Shift дважды" по привычке сразу после него - отмена, ещё
@@ -1536,7 +1587,10 @@ TStatus WorkerImplement::GetClipStringCallback() {
                 // и раскладку не меняем - иначе она переключится "сама".
                 LOG_ANY(L"convert: nothing changes. skip");
             } else {
-                if (cfg->two_caps) converted = TwoCaps::FixText(converted, TwoCapsExceptions()); // "LDe[" -> "Двух"
+                const bool code = IsCodeEditor();
+                if (cfg->two_caps && !code) converted = TwoCaps::FixText(converted, TwoCapsExceptions()); // "LDe[" -> "Двух"
+                if (cfg->fix_lone_i && !code && PRIMARYLANGID(LOWORD((UINT_PTR)to)) == LANG_ENGLISH)
+                    converted = TwoCaps::LoneIText(converted, TwoCapsExceptions());
                 LOG_ANY(L"convert selected {} -> {}, {} chars", (void*)from, (void*)to, converted.size());
                 m_cycleList.Clear();
                 TextFixed();
@@ -1572,7 +1626,7 @@ TStatus WorkerImplement::GetClipStringCallback() {
                 IFS_LOG(ProcessRevert({.flags = SW_CLIENT_CTRLV}));
                 pasted = true;
             }
-        } else if (data.length() > 100) {
+        } else if (data.length() > 65536) {
             LOG_ANY(L"TOO MANY TO REVERT. SKIP");
         } else if (m_lastRevertRequest == hk_toUpperSelected || m_lastRevertRequest == hk_InvertCaseSelected) {
             if (m_lastRevertRequest == hk_toUpperSelected)
@@ -1630,6 +1684,12 @@ void WorkerImplement::CliboardChanged() {
     if (request != CLRMY_NONE) {
         if (!isRecent) {
             LOG_WARN(L"Request not recent");
+            // Ctrl+C опоздал (> 500 мс), но бэкап ещё цел: вернуть старый буфер пользователя, чтобы выделение его не затёрло.
+            if (request == CLRMY_GET_FROM_CLIP && m_clipWorker.HasBackup()) {
+                RequestWaitClip(CLRMY_hk_RESTORE);
+                m_clipWorker.Restore();
+                Worker()->PostMsg([this, busy = m_clipWorker.busy.Current()](auto) { m_clipWorker.busy.Reset(busy); }, 300);
+            }
         } else {
             if (request == CLRMY_GET_FROM_CLIP) {
                 Worker()->PostMsg([](WorkerImplement* w) { w->GetClipStringCallback(); }, 20);
@@ -1655,12 +1715,19 @@ void WorkerImplement::ChangeForeground(HWND hwnd) {
     LOG_ANY(L"Now foreground hwnd={}", (void*)hwnd);
     // Флаг на указателе мыши "ненадолго" - и после смены окна, как флаг у текстового курсора (Дмитрий, 16.10.2026: "сразу
     // после запуска Блокнота или Word он не появляется, нужно сначала переключить раскладку").
-    PostMessage(g_guiHandle, WM_ForegroundChanged, 0, 0);
+    PostGuiMessage(WM_ForegroundChanged, 0, 0);
+    // Обновляем кэш разрешённых консольных программ в фоновом потоке, чтобы WH_KEYBOARD_LL не вызывал CreateToolhelp32Snapshot.
+    if (KeyHold::IsConsoleWindow(hwnd)) {
+        ConsolePrograms::UpdateAsyncCache(hwnd, conf_get_unsafe()->autoswitch_console);
+    }
+    else {
+        ConsolePrograms::InvalidateAsyncCache();
+    }
     m_autoWord = {}; // другое окно: своя раскладка, свой курсор
     m_autoSwitched = {};
     m_lastSwitchTotal = SIZE_MAX;
     m_twoCaps = {};
-    WarmUpEarly();
+    FocusCache().el.Release();
     DWORD procId = 0;
     DWORD threadid = GetWindowThreadProcessId(hwnd, &procId);
     if (threadid != m_dwIdThreadForeground && procId != m_dwIdProcoreground) {
@@ -1905,7 +1972,7 @@ void WorkerImplement::ProcessOurHotKey(Message_Hotkey&& keyData) {
     }
 
     if (hk == hk_ToggleAutoswitch) { // настройки и уведомление - на потоке окна движка (gui2/main.cpp)
-        PostMessage(g_guiHandle, WM_ToggleAutoswitch, 1, 0);
+        PostGuiMessage(WM_ToggleAutoswitch, 1, 0);
         return;
     }
 
@@ -2015,26 +2082,25 @@ void WorkerImplement::ProcessOurHotKey(Message_Hotkey&& keyData) {
                 LOG_ANY("nothing selected (Scintilla): skip");
                 RETURN_SUCCESS;
             }
-            // "Буфер занят" - до конца восстановления (GetClipStringCallback). Если буфер так и не
-            // изменится (ничего не выделено), сигнал снимется сам через 3 с.
+            // "Буфер занят" - до конца восстановления (GetClipStringCallback). Таймер-сторож на 700 мс чисто сбрасывает
+            // запрос, бэкап и ClipboardBusy, если ничего не было выделено и WM_CLIPBOARDUPDATE не пришёл.
             const uint64_t clipGen = ++m_clipGen;
             int busy = m_clipWorker.busy.Set();
             Worker()->PostMsg([this, busy](auto) { m_clipWorker.busy.Reset(busy); }, 3000);
-            // m_savedClipData = m_clipWorker.getCurString();
             RequestWaitClip(CLRMY_GET_FROM_CLIP);  // регистрируем запрос.
             LOG_ANY(L"save buff");
             // При быстрой повторной конвертации (чаще 250 мс) сохраняем исходный буфер до первой из них.
             if (!m_clipWorker.HasBackup()) m_clipWorker.BackupCurrent();
-            if (m_clipWorker.HasBackup()) {
-                // пулим очистку памяти на всякий случай
-                Worker()->PostMsg(
-                    [this, clipGen](auto w) {
-                        if (clipGen == m_clipGen && (GetTickCount64() - m_dwLastCtrlCReqvest) > 7000) {
-                            m_clipWorker.ClearBackup();
-                        }
-                    },
-                    10000);
-            }
+            Worker()->PostMsg(
+                [this, clipGen, busy](auto) {
+                    if (clipGen == m_clipGen && m_clipRequest == CLRMY_GET_FROM_CLIP) {
+                        LOG_ANY(L"clip watchdog: no WM_CLIPBOARDUPDATE in 700 ms, clearing request/backup/busy");
+                        m_clipRequest = CLRMY_NONE;
+                        m_clipWorker.ClearBackup();
+                        m_clipWorker.busy.Reset(busy);
+                    }
+                },
+                700);
             if (hk == hk_RevertLine) {
                 // Выделить от курсора до начала строки; короткая пауза, чтобы окно успело выделить до Ctrl+C.
                 InputSender::SendWithPause(CHotKey(VK_LSHIFT, VK_HOME));
@@ -2127,9 +2193,15 @@ TStatus WorkerImplement::ProcessRevert(ContextRevert&& ctxRevert) {
         else {
             // Сразу нужную, а не "следующую": если прошлое переключение ещё не дошло, два "следующих" вернули бы назад.
             SetNewLay(want ? want : ctxRevert.lay);
-            HKL got = WaitOtherLay(prevLay, IsNotepad() ? 15 : 2, 40);
-            target = want;
-            if (target == 0) target = got;
+            if (TestFlag(ctxRevert.flags, SW_CLIENT_NO_WAIT_LANG) && want != 0) {
+                target = want;
+                topWndInfo2.lay = want;
+            }
+            else {
+                HKL got = WaitOtherLay(prevLay, IsNotepad() ? 15 : 2, 40);
+                target = want;
+                if (target == 0) target = got;
+            }
         }
     }
 
@@ -2156,10 +2228,11 @@ TStatus WorkerImplement::ProcessRevert(ContextRevert&& ctxRevert) {
         RETURN_SUCCESS;
     }
 
-    if (TestFlag(ctxRevert.flags, SW_CLIENT_PUTTEXT) && target != 0 && conf_get_unsafe()->two_caps && !m_is_last_caps) {
+    const bool anyCaps = std::ranges::any_of(ctxRevert.keylist, [](const TKeyBaseInfo& k) { return k.is_caps; });
+    if (TestFlag(ctxRevert.flags, SW_CLIENT_PUTTEXT) && target != 0 && conf_get_unsafe()->two_caps && !anyCaps) {
         FixTwoCapsInKeys(ctxRevert.keylist, target);
     }
-    if (TestFlag(ctxRevert.flags, SW_CLIENT_PUTTEXT) && target != 0 && !m_is_last_caps)
+    if (TestFlag(ctxRevert.flags, SW_CLIENT_PUTTEXT) && target != 0 && !anyCaps)
         LoneIInKeys(ctxRevert.keylist, target);
     // Буфер слов - как будет на экране: заглавные, исправленные при переводе (здесь и TwoCapsInKeys; i - I), - и в нём.
     // Иначе ДВе ЗАглавные в конце слова исправляли то же слово ещё раз: "ЕРщыую" - "Those." на "ю", и на Enter -
@@ -2171,7 +2244,7 @@ TStatus WorkerImplement::ProcessRevert(ContextRevert&& ctxRevert) {
         if ((conf_get_unsafe()->retype_keys && !textOnly) || target == 0) {
             InputSender::SendKeys(ctxRevert.keylist, m_is_last_caps);
         } else {
-            InputSender::SendKeysAsText(ctxRevert.keylist, target, m_is_last_caps, delay, stop);
+            InputSender::SendKeysAsText(ctxRevert.keylist, target, m_is_last_caps, delay, stop, true);
         }
     }
 

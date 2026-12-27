@@ -15,6 +15,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 
+#include <atomic>
 #include <map>
 #include <set>
 #include <string>
@@ -128,6 +129,42 @@ inline bool Allowed(HWND w, const std::set<std::wstring>& programs) {
 	allowed = allowed && !prompt;
 	cache = { w, now, allowed };
 	return allowed;
+}
+
+// Безопасный для WH_KEYBOARD_LL атомарный кэш: хук читает только готовый флаг без CreateToolhelp32Snapshot,
+// а рабочий поток обновляет его при смене окна и лениво раз в 2 с, пока в фокусе консоль.
+namespace detail {
+inline std::atomic<HWND> g_asyncHwnd{ nullptr };
+inline std::atomic<bool> g_asyncAllowed{ false };
+inline std::atomic<ULONGLONG> g_asyncAt{ 0 };
+}
+
+inline void InvalidateAsyncCache() {
+	detail::g_asyncHwnd.store(nullptr, std::memory_order_release);
+}
+
+inline bool AllowedCached(HWND w) {
+	if (!w) return false;
+	if (detail::g_asyncHwnd.load(std::memory_order_acquire) != w) return false;
+	return detail::g_asyncAllowed.load(std::memory_order_acquire);
+}
+
+inline ULONGLONG AsyncCacheTime() {
+	return detail::g_asyncAt.load(std::memory_order_acquire);
+}
+
+inline bool UpdateAsyncCache(HWND w, const std::set<std::wstring>& programs) {
+	if (!w || programs.empty()) {
+		detail::g_asyncAllowed.store(false, std::memory_order_relaxed);
+		detail::g_asyncAt.store(GetTickCount64(), std::memory_order_relaxed);
+		detail::g_asyncHwnd.store(w, std::memory_order_release);
+		return false;
+	}
+	const bool ok = Allowed(w, programs);
+	detail::g_asyncAllowed.store(ok, std::memory_order_relaxed);
+	detail::g_asyncAt.store(GetTickCount64(), std::memory_order_relaxed);
+	detail::g_asyncHwnd.store(w, std::memory_order_release);
+	return ok;
 }
 
 }

@@ -27,6 +27,36 @@ namespace LayoutConvert {
 		return n;
 	}
 
+	// Есть ли в тексте хотя бы одна буква.
+	inline bool HasLetters(const std::wstring& text) {
+		for (wchar_t c : text)
+			if (IsCharAlphaW(c)) return true;
+		return false;
+	}
+
+	// Сколько букв текста набирается в раскладке (без учёта общих знаков препинания и цифр).
+	inline int TypeableLetters(const std::wstring& text, HKL lay) {
+		int n = 0;
+		for (wchar_t c : text) {
+			if (IsCharAlphaW(c) && VkKeyScanExW(c, lay) != -1) n++;
+		}
+		return n;
+	}
+
+	inline HKL SourceLetters(const std::wstring& text, const std::vector<HKL>& layouts, HKL current) {
+		HKL best = current;
+		int bestCount = current ? TypeableLetters(text, current) : -1;
+		for (HKL lay : layouts) {
+			if (lay == current) continue;
+			const int n = TypeableLetters(text, lay);
+			if (n > bestCount) {
+				best = lay;
+				bestCount = n;
+			}
+		}
+		return best;
+	}
+
 	// Раскладка, в которой набран текст: та, где набирается больше всего его символов; при равенстве -
 	// текущая (строку из цифр и знаков, одинаковых в обеих раскладках, считаем набранной в текущей).
 	inline HKL Source(const std::wstring& text, const std::vector<HKL>& layouts, HKL current) {
@@ -92,6 +122,17 @@ namespace LayoutConvert {
 			while (j < text.size() && !Keep(text[j])) j++;
 			const std::wstring word = text.substr(i, j - i);
 			i = j;
+			if (HasLetters(word)) {
+				if (TypeableLetters(word, from) > 0) {
+					out += Convert(word, from, to);
+					continue;
+				}
+				const HKL own = SourceLetters(word, layouts, from);
+				const HKL ownTo = own != from ? next(own) : 0;
+				std::wstring conv = ownTo && ownTo != own ? Convert(word, own, ownTo) : word;
+				out += conv != word && wrong(word, own, conv, ownTo) ? conv : word;
+				continue;
+			}
 			if (Typeable(word, from) > 0) {
 				out += Convert(word, from, to);
 				continue;

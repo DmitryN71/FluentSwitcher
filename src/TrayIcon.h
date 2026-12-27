@@ -58,15 +58,25 @@ class TrayIcon {
 #ifdef SS_WIN_7_COMPAT
 		return { 16,16 };
 #else
-		UINT dpi = GetDpiForSystem();
-		// Получаем ширину и высоту малой иконки (для трея) с учетом DPI
+		HWND trayWnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+		UINT dpi = trayWnd ? GetDpiForWindow(trayWnd) : 0;
+		if (!dpi) dpi = GetDpiForSystem();
+		// Получаем ширину и высоту малой иконки (для трея) с учетом текущего DPI панели задач
 		int iconWidth = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
 		int iconHeight = GetSystemMetricsForDpi(SM_CYSMICON, dpi);
 		return { iconWidth, iconHeight };
 #endif
 
 	}
+	Vec_i2 m_lastSize{ 0, 0 };
 public:
+	void OnDisplayChange() {
+		const Vec_i2 sz = GetSize();
+		if (sz.x != m_lastSize.x || sz.y != m_lastSize.y) {
+			m_lastSize = sz;
+			Update();
+		}
+	}
 	WinTray& TrayHandler() {
 		return tray;
 	}
@@ -78,14 +88,19 @@ public:
 		m_fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnForeground, 0, 0,
 			WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 		// Назначены оба щелчка - одиночный ждёт, не будет ли второго (время двойного щелчка из настроек Windows).
+		// Фокус на m_lastApp переводим только когда одиночный щелчок действительно сработал (не до ожидания двойного).
 		tray.OnLeftClick([this]() {
 			const Click single = ClickOf(conf_get_unsafe()->tray_click);
 			if (single == Click::Nothing) return;
-			PrepareClick(single);
 			if (ClickOf(conf_get_unsafe()->tray_double_click) != Click::Nothing)
-				tray.StartTimer(GetDoubleClickTime(), [this, single] { RunClick(single, "click (no double one came)"); });
-			else
+				tray.StartTimer(GetDoubleClickTime(), [this, single] {
+					PrepareClick(single);
+					RunClick(single, "click (no double one came)");
+				});
+			else {
+				PrepareClick(single);
 				RunClick(single, "click");
+			}
 		});
 		tray.OnDouble([this]() {
 			tray.StopTimer();
@@ -116,7 +131,9 @@ public:
 			res.push_back({ .name = LOC("Enabled"), .callback = []() { try_toggle_enable(); }, .is_checkbox = true,
 			                .edit_val = g_enabled.IsEnabled(), .icon = 0xE765, .state = []() { return g_enabled.IsEnabled(); } });
 			// Автопереключение (форум, 09.10.2026, AlexPORTrb: "и в контекстное меню значка в трее"): значок - две стрелки.
-			res.push_back({ .name = LOC("Auto switch"), .callback = []() { SendMessage(g_guiHandle, WM_ToggleAutoswitch, 0, 0); },
+			res.push_back({ .name = LOC("Auto switch"), .callback = []() {
+				if (HWND h = g_guiHandle.load(std::memory_order_acquire)) SendMessageW(h, WM_ToggleAutoswitch, 0, 0);
+			},
 			                .is_checkbox = true, .edit_val = conf_get_unsafe()->autoswitch, .icon = 0xE8AB,
 			                .state = []() { return conf_get_unsafe()->autoswitch; } });
 			res.push_back({ .is_separator = true });

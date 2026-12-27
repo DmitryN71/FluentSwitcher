@@ -15,6 +15,7 @@
 #include <wrl/client.h>
 
 #include <string>
+#include <thread>
 
 namespace OpenAsUserDetails {
 
@@ -30,9 +31,14 @@ inline bool IsElevated() {
 	return elevated;
 }
 
-inline bool ThroughDesktop(const std::wstring& target) {
+inline bool ThroughDesktopSta(const std::wstring& target) {
 	using Microsoft::WRL::ComPtr;
 	const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+	if (init == RPC_E_CHANGED_MODE) {
+		bool res = false;
+		std::thread([&] { res = ThroughDesktopSta(target); }).join();
+		return res;
+	}
 	bool ok = false;
 	{
 		ComPtr<IShellWindows> windows;
@@ -79,10 +85,26 @@ inline bool ThroughDesktop(const std::wstring& target) {
 	return ok;
 }
 
+inline bool ThroughDesktop(const std::wstring& target) {
+	return ThroughDesktopSta(target);
+}
+
 }
 
 inline bool OpenAsUser(const std::wstring& target) {
 	if (OpenAsUserDetails::IsElevated() && OpenAsUserDetails::ThroughDesktop(target))
 		return true;
-	return (INT_PTR)ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL) > 32;
+	const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+	if (init == RPC_E_CHANGED_MODE) {
+		bool ok = false;
+		std::thread([&] {
+			const HRESULT sub = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+			ok = (INT_PTR)ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL) > 32;
+			if (SUCCEEDED(sub)) CoUninitialize();
+		}).join();
+		return ok;
+	}
+	const bool ok = (INT_PTR)ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL) > 32;
+	if (SUCCEEDED(init)) CoUninitialize();
+	return ok;
 }

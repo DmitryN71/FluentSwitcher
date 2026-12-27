@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SwAutostart.h"
+#include "Rules.h"
 
 // Команды отдельного окна настроек (FluentSwitcher Settings) движку.
 // Окно настроек находит окно движка FindWindowEx(HWND_MESSAGE, nullptr, L"SimpleSwitcher_Timer_001", nullptr)
@@ -113,6 +114,14 @@ namespace SettingsIpc {
 		return res;
 	}
 
+	inline void RebuildKeyHoldTablesFromGui() {
+		const auto cfg = conf_get_unsafe();
+		const auto& rules = Rules::Current();
+		std::vector<HKL> lays;
+		for (HKL l : cfg->layouts_info.EnabledLayouts()) lays.push_back(l);
+		KeyHold::RebuildKeyTables(cfg->autoswitch_force, rules.shortEn, rules.shortRu, lays);
+	}
+
 	// На потоке интерфейса движка (окно SimpleSwitcher_Timer_001).
 	inline std::optional<LRESULT> Handle(UINT msg, WPARAM wParam) {
 		if (msg == msgGetState) {
@@ -120,12 +129,13 @@ namespace SettingsIpc {
 		}
 		if (msg == msgReloadConfig) {
 			LOG_ANY("ipc: reload config");
-			// Счёт исправлений вручную в памяти новее файла (в файл он идёт раз в минуту), а окно его не меняет: оставить
-			// свой целиком - и снятое с него (исправили обратно, забытое при трёхстах словах) не вернётся из файла.
-			auto fixCounts = std::move(cfg_details::conf_gui()->autoswitch_fix);
-			const bool loaded = cfg_details::ReloadGuiConfig(); // нет - остались прежние настройки, окно скажет
-			cfg_details::conf_gui()->autoswitch_fix = std::move(fixCounts);
+			// Счёт исправлений вручную в памяти новее файла (в файл он идёт раз в минуту), а окно его не меняет: передать
+			// в ReloadGuiConfig до FileMissesFields / ApplyGuiConfig, чтобы в файл и g_config не попали старые счётчики.
+			const auto fixCounts = cfg_details::conf_gui()->autoswitch_fix;
+			const bool loaded = cfg_details::ReloadGuiConfig(&fixCounts); // нет - остались прежние настройки, окно скажет
 			SyncLayouts(); // в файле могли остаться не все раскладки Windows
+			RebuildKeyHoldTablesFromGui();
+			Worker()->PostMsg([](auto p) { p->WarmUpEarly(); });
 			ApplyAcessebil();
 			ApplyLocalization(); // меню у значка и уведомления - на новом языке сразу (форум, gutasiho, 10.10.2026)
 			CapsLockOffNow();
@@ -171,12 +181,12 @@ namespace SettingsIpc {
 			return 1;
 		}
 		if (msg == msgUpdateChecked) {
-			PostMessageW(g_guiHandle, WM_UpdateChecked, 0, 0); // уведомление показывает значок (gui2/main.cpp)
+			PostGuiMessage(WM_UpdateChecked, 0, 0); // уведомление показывает значок (gui2/main.cpp)
 			return 1;
 		}
 		if (msg == msgUpdate) {
 			LOG_ANY("ipc: update");
-			PostMessageW(g_guiHandle, WM_UpdateStart, 0, 0);
+			PostGuiMessage(WM_UpdateStart, 0, 0);
 			return 1;
 		}
 		if (msg == msgQuit) {

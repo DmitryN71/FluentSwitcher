@@ -41,6 +41,7 @@ struct TKeyBaseInfo {
 	//bool is_letter = false;
 	TKeyType type = TKeyType::KEYTYPE_NONE;
 	bool space_on_extended = false; // всегда space если extended separation.
+	wchar_t altgr_char = 0;         // печатный символ AltGr (« » — € ą...), сохраняется при перепечатке
 
 	void revert_shift_for_letter() {
 		is_shift = !is_shift;

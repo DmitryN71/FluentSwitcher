@@ -106,17 +106,22 @@ public:
 		m_applied = false;
 		m_key.clear();
 		StopTimer();
-		std::error_code ec;
-		std::filesystem::remove(MarkPath(), ec);
+		RemoveMarks();
 		if (conf_get_unsafe()->mouse_flag == 1) OnLayout(0);
 	}
 
 	// Метка от прошлого запуска (вышел, не вернув указатели) - вернуть их. И при удалении программы (--cleanup).
 	static void RestoreLeftover() {
 		std::error_code ec;
-		if (!std::filesystem::exists(MarkPath(), ec)) return;
+		bool had = false;
+		for (const auto& p : MarkPaths()) {
+			if (!p.empty() && std::filesystem::exists(p, ec)) {
+				had = true;
+				std::filesystem::remove(p, ec);
+			}
+		}
+		if (!had) return;
 		SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
-		std::filesystem::remove(MarkPath(), ec);
 		LOG_ANY("mouse flag: the pointer left by a previous run is put back");
 	}
 
@@ -124,6 +129,25 @@ private:
 	static constexpr DWORD kOcrIBeam = 32513; // OCR_IBEAM (winuser.h - только с OEMRESOURCE)
 
 	static std::filesystem::path MarkPath() { return PathUtils::GetPath_folder_noLower2() / L"FluentSwitcher.cursor"; }
+	static std::filesystem::path FallbackMarkPath() {
+		wchar_t buf[MAX_PATH] = {};
+		if (GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH) == 0) return {};
+		return std::filesystem::path(buf) / L"FluentSwitcher" / L"FluentSwitcher.cursor";
+	}
+	static std::vector<std::filesystem::path> MarkPaths() {
+		std::vector<std::filesystem::path> res{ MarkPath() };
+		if (auto fb = FallbackMarkPath(); !fb.empty()) res.push_back(std::move(fb));
+		return res;
+	}
+	void RemoveMarks() {
+		std::error_code ec;
+		if (!m_activeMark.empty()) {
+			std::filesystem::remove(m_activeMark, ec);
+			m_activeMark.clear();
+		}
+		for (const auto& p : MarkPaths())
+			if (!p.empty()) std::filesystem::remove(p, ec);
+	}
 
 	// Что задаёт указатели: схема и файлы (Control Panel\Cursors), размер и цвет (Accessibility), масштаб главного экрана.
 	static std::wstring Signature() {
@@ -207,10 +231,20 @@ private:
 		if (m_timer) KillTimer(nullptr, m_timer);
 		m_timer = 0;
 	}
+	void StopFocusTimer() {
+		if (m_focusTimer) KillTimer(nullptr, m_focusTimer);
+		m_focusTimer = 0;
+	}
+	static void CALLBACK OnFocusTimer(HWND, UINT, UINT_PTR, DWORD) {
+		if (!s_instance) return;
+		s_instance->StopFocusTimer();
+		s_instance->OnWindow();
+	}
 
 	// Всё выключить: флаг не показывается.
 	void Off() {
 		StopTimer();
+		StopFocusTimer();
 		HookFocus(false);
 		Restore();
 	}
@@ -228,10 +262,14 @@ private:
 		} else {
 			UnhookWinEvent(m_focusHook);
 			m_focusHook = nullptr;
+			StopFocusTimer();
 		}
 	}
+	// Debounce 50 мс: в браузерах и VS Code EVENT_OBJECT_FOCUS может сыпаться на каждую букву.
 	static void CALLBACK OnFocus(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
-		if (s_instance) s_instance->OnWindow();
+		if (!s_instance) return;
+		s_instance->StopFocusTimer();
+		s_instance->m_focusTimer = SetTimer(nullptr, 0, 50, OnFocusTimer);
 	}
 
 	// Конец сеанса Windows (выход, перезагрузка, выключение): цикла сообщений и деструктора больше не будет - указатель
@@ -329,16 +367,25 @@ private:
 			return;
 		}
 		std::error_code ec;
-		const std::filesystem::path mark = MarkPath();
 		if (!m_applied) { // метка - до подмены: упадём сразу после - вернём при запуске
-			FILE* f = nullptr;
-			if (_wfopen_s(&f, mark.c_str(), L"wb") == 0 && f) fclose(f);
+			auto writeMark = [&](const std::filesystem::path& p) {
+				if (p.empty()) return false;
+				std::filesystem::create_directories(p.parent_path(), ec);
+				FILE* f = nullptr;
+				if (_wfopen_s(&f, p.c_str(), L"wb") == 0 && f) {
+					fclose(f);
+					m_activeMark = p;
+					return true;
+				}
+				return false;
+			};
+			if (!writeMark(MarkPath())) writeMark(FallbackMarkPath());
 		}
 		// Windows забирает указатель себе (и сама его уничтожит).
 		if (!SetSystemCursor(cursor, kOcrIBeam)) {
 			LOG_WARN("mouse flag: SetSystemCursor failed {}", GetLastError());
 			DestroyCursor(cursor);
-			if (!m_applied) std::filesystem::remove(mark, ec);
+			if (!m_applied) RemoveMarks();
 			return;
 		}
 		m_applied = true;
@@ -352,13 +399,13 @@ private:
 		SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
 		m_applied = false;
 		m_key.clear();
-		std::error_code ec;
-		std::filesystem::remove(MarkPath(), ec);
+		RemoveMarks();
 		LOG_ANY("mouse flag: the text pointer of Windows is back");
 	}
 
 	HKL m_lay = nullptr;
 	bool m_applied = false; // указатель-текст сейчас наш
+	std::filesystem::path m_activeMark;
 	std::wstring m_key;     // с каким флагом
 	uint64_t m_print = 0;   // и какой он у Windows после подмены (Print)
 	std::wstring m_failedKey; // для этого флага картинки нет
@@ -367,6 +414,7 @@ private:
 	bool m_baseOk = false;
 	std::map<std::wstring, HCURSOR> m_made; // собранные указатели с флагом (Made)
 	UINT_PTR m_timer = 0;        // "ненадолго"
+	UINT_PTR m_focusTimer = 0;   // debounce EVENT_OBJECT_FOCUS (50 мс)
 	HWINEVENTHOOK m_focusHook = nullptr; // "ненадолго": смена поля
 	HWND m_session = nullptr;    // конец сеанса Windows (CreateSessionWindow)
 	DWORD m_excludedPid = 0;     // Excluded: для какого процесса и каких настроек решено

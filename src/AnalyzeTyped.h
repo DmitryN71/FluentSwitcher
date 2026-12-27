@@ -12,14 +12,17 @@ inline TKeyType AnalizeTyped(const CHotKey& key, UINT vk, const TScanCode_Ext& s
 	auto size = key.Size() - count_keys + 1;
 
 	bool is_shift = key.HasMod(VK_SHIFT);
+	bool is_altgr = false;
 
-	if (size > 2) {
-		return KEYTYPE_COMMAND_CLEAR;
-	}
-
-	if (size == 2) {
-		if (!is_shift)
+	if (size > 2 || (size == 2 && !is_shift)) {
+		// AltGr (LCtrl + RAlt, опционально с Shift): типографская раскладка Бирмана (« » —) и европейские (ą ł €).
+		const bool hasAltGr = key.HasKey(VK_LCONTROL, true) && key.HasKey(VK_RMENU, true) &&
+			!key.HasKey(VK_RCONTROL, true) && !key.HasKey(VK_LMENU, true) && !key.HasMod(VKE_WIN);
+		const size_t expectedSize = is_shift ? 4 : 3;
+		if (!hasAltGr || size != expectedSize) {
 			return KEYTYPE_COMMAND_CLEAR;
+		}
+		is_altgr = true;
 	}
 
 	switch (vk) {
@@ -88,6 +91,23 @@ inline TKeyType AnalizeTyped(const CHotKey& key, UINT vk, const TScanCode_Ext& s
 		LOG_ANY(L"bad mapping");
 	}
 
+	if (is_altgr) {
+		UINT useVk = isBadMapping ? vk : scan.to_vk_or_def(lay, vk);
+		BYTE state[256] = {};
+		state[VK_CONTROL] = 0x80;
+		state[VK_MENU] = 0x80;
+		if (is_shift) state[VK_SHIFT] = 0x80;
+		wchar_t buf[8] = {};
+		int n = useVk ? ToUnicodeEx(useVk, scan.scan, state, buf, 8, 4, lay) : 0;
+		if (n == 1 && buf[0] >= L' ') {
+			data.altgr_char = buf[0];
+			if (StrUtils::isLetter(buf[0])) return KEYTYPE_LETTER;
+			if (StrUtils::isDigit(buf[0])) return KEYTYPE_LETTER_OR_SPACE;
+			return KEYTYPE_SPACE;
+		}
+		return KEYTYPE_COMMAND_CLEAR;
+	}
+
 	auto curSymbol = Utils::VkCodeToChar(isBadMapping ? vk : scan.to_vk_or_def(lay,vk), scan.scan, is_shift, lay);
 	if (curSymbol == 0)
 		return KEYTYPE_COMMAND_CLEAR;
@@ -99,66 +119,49 @@ inline TKeyType AnalizeTyped(const CHotKey& key, UINT vk, const TScanCode_Ext& s
 		return KEYTYPE_LETTER_OR_SPACE; 
 	}
 
-	if (cfg->layouts_info.CntLayoutEnabled() <= 3) {
+	// "_" и "-" - части слова (snake_case, "кто-то"); одинаковый алгоритм для любого числа включённых раскладок (вкл. 4+).
+	auto is_letter = [](wchar_t c) { return c == L'_' || c == L'-' || StrUtils::isLetter(c); };
 
-		// "_" и "-" - части слова (snake_case, "кто-то"); настройки SimpleSwitcher "Считать буквами" (treat_as_letters) и
-		// "Где кончается слово" (separate_ext_mode) убраны в 1.5.16: в окне их не было с 1.5.0, а разумное значение одно.
-		auto is_letter = [](wchar_t c) { return c == L'_' || c == L'-' || StrUtils::isLetter(c); };
+	bool have_letter = is_letter(curSymbol);
+	bool have_custom = !have_letter;
+	bool have_changes = false;
 
-		bool have_letter = is_letter(curSymbol);
-		bool have_custom = !have_letter;
-		bool have_changes = false;
+	// проверим возможные варианты для символа.
 
-		// проверим возможные варианты для символа.
-
-		for (const auto& it : cfg->layouts_info.EnabledLayouts()) {
-			if (it != lay) {
-				auto symb = Utils::VkCodeToChar(isBadMapping ? vk : scan.to_vk_or_def(it,vk), scan.scan, is_shift, it);
-				if (symb == -1) {
-					LOG_WARN(L"dead symbol on other layout");
-					return KEYTYPE_LETTER;
-				}
-				if (symb == 0) {
-					LOG_WARN(L"bad symbol on other layout");
-					return KEYTYPE_LETTER;
-				}
-				if (symb != curSymbol) {
-					have_changes = true;
-				}
-				if (is_letter(symb)) {
-					have_letter = true;
-				}
-				else {
-					have_custom = true;
-				}
+	for (const auto& it : cfg->layouts_info.EnabledLayouts()) {
+		if (it != lay) {
+			auto symb = Utils::VkCodeToChar(isBadMapping ? vk : scan.to_vk_or_def(it,vk), scan.scan, is_shift, it);
+			if (symb == -1) {
+				LOG_WARN(L"dead symbol on other layout");
+				return KEYTYPE_LETTER;
+			}
+			if (symb == 0) {
+				LOG_WARN(L"bad symbol on other layout");
+				return KEYTYPE_LETTER;
+			}
+			if (symb != curSymbol) {
+				have_changes = true;
+			}
+			if (is_letter(symb)) {
+				have_letter = true;
+			}
+			else {
+				have_custom = true;
 			}
 		}
-		if (!have_changes) {
-			if (curSymbol == L'-') {
-				data.space_on_extended = true; // '-' всегда является пробелом, если extended separation
-			}
-			return have_letter ? KEYTYPE_LETTER_OR_SPACE : KEYTYPE_SPACE;
-		}
-		if (!have_letter) {
-			return KEYTYPE_CUSTOM;
-		}
-		if (have_custom) {
-			return KEYTYPE_LETTER_OR_CUSTOM;
-		}
-		return KEYTYPE_LETTER;
 	}
-	else {
-
-		// old simple algo
-
-		if (StrUtils::IsSpace(curSymbol)) 
-			return KEYTYPE_SPACE;
-
-		if (vk == VK_OEM_2) {
-			return KEYTYPE_CUSTOM;
+	if (!have_changes) {
+		if (curSymbol == L'-') {
+			data.space_on_extended = true; // '-' всегда является пробелом, если extended separation
 		}
-
-		return KEYTYPE_LETTER;
+		return have_letter ? KEYTYPE_LETTER_OR_SPACE : KEYTYPE_SPACE;
 	}
+	if (!have_letter) {
+		return KEYTYPE_CUSTOM;
+	}
+	if (have_custom) {
+		return KEYTYPE_LETTER_OR_CUSTOM;
+	}
+	return KEYTYPE_LETTER;
 
 }

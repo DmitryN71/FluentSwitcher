@@ -152,9 +152,12 @@ inline bool ForeignReplay(const KBDLLHOOKSTRUCT& k) {
 inline bool batchEnded = false; // последнее отправленное прошло через хук: что дальше - AfterKey
 inline bool flushing = false;   // последняя отправка - всё сразу после неудачи (не в счёт удачи)
 inline bool sending = false;    // поток хука внутри SendInput (SendBatch): хук сейчас зовётся из него
+inline bool syncSendInput = true; // в Windows WH_KEYBOARD_LL вызывается синхронно внутри SendInput (для тестов с async-доставкой - false)
 inline bool sendFailed = false; // последняя отправка не ушла вся: остальное - по таймеру
+inline int sendFailCount = 0;   // сколько раз подряд SendInput не смог отправить порцию (лимит 5 -> AbortAll)
 inline int failures = 0;        // неудач подряд (таймаут, отправленное не вернулось)
-inline ULONGLONG pausedUntil = 0; // три неудачи подряд - до этой минуты не придерживать
+inline ULONGLONG pauseMs = 15 * 1000; // пауза после 3 неудач подряд: 15 с -> 60 с, сбрасывается на успехе
+inline ULONGLONG pausedUntil = 0; // три неудачи подряд - до этого момента не придерживать
 
 // Рабочий поток: решено, исправлять или нет, - можно отпускать придержку id.
 inline void RequestRelease(unsigned id) {
@@ -197,36 +200,60 @@ inline bool IsConsoleWindow(HWND w) {
 	return false;
 }
 
+// Кэш CanHold по (fg, pid, cfg): сбрасывается на EVENT_SYSTEM_FOREGROUND, чтобы не звать OpenProcess /
+// OpenProcessToken / GetTokenInformation на каждом слове внутри WH_KEYBOARD_LL.
+struct CanHoldCache {
+	HWND fg = nullptr;
+	DWORD pid = 0;
+	const ProgramConfig* cfg = nullptr;
+	bool result = false;
+};
+inline CanHoldCache canHoldCache;
+inline void InvalidateCanHoldCache() { canHoldCache = {}; }
+
 // Окно впереди запущено от администратора, а мы нет: Windows не даст отправить ему нажатия - придерживать нельзя,
 // они бы пропали. Окно удалённого рабочего стола или виртуальной машины (RemoteDesktop.h): придерживаем, если там
 // работаем (work_in_remote; без придержки нет и автопереключения - Дмитрий 09.10.2026, rc8), иначе там молчим.
-// Консоль: там мы ничего не исправляем - придерживать незачем; консоль из списка consolePrograms (autoswitch_console)
-// - можно.
+// Консоль: в хуке читаем только готовый атомарный кэш ConsolePrograms::AllowedCached (без CreateToolhelp32Snapshot!).
 inline bool CanHold(const std::set<std::wstring>* consolePrograms = nullptr) {
 	const HWND fg = GetForegroundWindow();
-	if (IsConsoleWindow(fg) && !(consolePrograms && ConsolePrograms::Allowed(fg, *consolePrograms))) return false;
+	if (!fg) return false;
+	if (IsConsoleWindow(fg)) {
+		if (!consolePrograms || consolePrograms->empty()) return false;
+		if (!ConsolePrograms::AllowedCached(fg)) return false;
+	}
 	DWORD pid = 0;
 	GetWindowThreadProcessId(fg, &pid);
+	auto cfg = conf_get_unsafe();
+	if (canHoldCache.fg == fg && canHoldCache.pid == pid && canHoldCache.cfg == cfg.get())
+		return canHoldCache.result;
+	bool res = false;
 	HANDLE process = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr;
-	if (!process) return Utils::IsSelfElevated();
-	if (RemoteDesktop::IsClientProcess(process)) {
+	if (!process) {
+		res = Utils::IsSelfElevated();
+	}
+	else if (RemoteDesktop::IsClientProcess(process)) {
 		CloseHandle(process);
-		return conf_get_unsafe()->work_in_remote;
+		res = cfg->work_in_remote;
 	}
-	if (Utils::IsSelfElevated()) {
+	else if (Utils::IsSelfElevated()) {
 		CloseHandle(process);
-		return true;
+		res = true;
 	}
-	bool elevated = false;
-	HANDLE token = nullptr;
-	if (OpenProcessToken(process, TOKEN_QUERY, &token)) {
-		TOKEN_ELEVATION e{};
-		DWORD size = 0;
-		elevated = GetTokenInformation(token, TokenElevation, &e, sizeof(e), &size) && e.TokenIsElevated;
-		CloseHandle(token);
+	else {
+		bool elevated = false;
+		HANDLE token = nullptr;
+		if (OpenProcessToken(process, TOKEN_QUERY, &token)) {
+			TOKEN_ELEVATION e{};
+			DWORD size = 0;
+			elevated = GetTokenInformation(token, TokenElevation, &e, sizeof(e), &size) && e.TokenIsElevated;
+			CloseHandle(token);
+		}
+		CloseHandle(process);
+		res = !elevated;
 	}
-	CloseHandle(process);
-	return !elevated;
+	canHoldCache = { fg, pid, cfg.get(), res };
+	return res;
 }
 
 // Начать придержку; её номер - рабочему потоку. Ждущие своей порции остаются: они набраны после этой клавиши.
@@ -240,12 +267,35 @@ inline unsigned Start() {
 	return generation;
 }
 
-// Неудача: таймаут или отправленное не вернулось. Три подряд - что-то не так в этой системе: не придерживать 5 минут.
+inline void ResetWord();
+
+// Полный сброс придержки при UAC / блокировке экрана / исчерпании попыток SendInput: старые нажатия не вывалятся
+// потом в разблокированное окно.
+inline void AbortAll() {
+	active = false;
+	current = 0;
+	timedOut = false;
+	sendFailed = false;
+	sendFailCount = 0;
+	replaying = 0;
+	flushing = false;
+	batchEnded = false;
+	held.clear();
+	foreignOut.clear();
+	ForgetRemaps();
+	ResetWord();
+	caretMoves++;
+	if (HWND w = window) KillTimer(w, kTimer);
+}
+
+// Неудача: таймаут или отправленное не вернулось. Три подряд - короткая пауза с откатом (15 с -> 60 с), сбрасывается
+// на первом успешном прохождении (вместо тихой 5-минутной паузы).
 inline void Fail() {
 	if (++failures < 3) return;
 	failures = 0;
-	pausedUntil = now() + 5 * 60 * 1000;
-	LOG_WARN("hold: three failures in a row, not holding keys for 5 minutes");
+	pausedUntil = now() + pauseMs;
+	LOG_WARN("hold: three failures in a row, pausing key hold for {} s", pauseMs / 1000);
+	pauseMs = std::min<ULONGLONG>(pauseMs * 4, 60 * 1000);
 }
 
 // Сроки: отправленное не вернулось через хук за 1 с - не ждать его (не посреди отправки: она сама долгая, если
@@ -348,8 +398,13 @@ inline void SendBatch(bool all = false) {
 	sending = false;
 	LOG_ANY("hold: sent {} of {} held keys, {} wait", sent, list.size(), held.size());
 	if (sent < list.size()) {
-		// Не ушли (другой рабочий стол: UAC, блокировка) - обратно в начало очереди, ещё раз - по таймеру (Tick): иначе
-		// пропали бы и отпускания Ctrl, Shift, и они остались бы нажатыми.
+		// Не ушли (другой рабочий стол: UAC, блокировка) - обратно в начало очереди, ещё раз - по таймеру (Tick),
+		// но не бесконечно: после 5 неудачных попыток подряд сбрасываем очередь (AbortAll).
+		if (++sendFailCount >= 5) {
+			LOG_WARN("hold: SendInput failed {} times in a row (error {}), aborting held queue", sendFailCount, error);
+			AbortAll();
+			return;
+		}
 		if (!sendFailed) {
 			LOG_WARN("hold: {} keys not sent, error {}, will try again", list.size() - sent, error);
 			Fail();
@@ -363,10 +418,13 @@ inline void SendBatch(bool all = false) {
 		const size_t unsent = list.size() - sent;
 		replaying = replaying > unsent ? replaying - unsent : 0;
 	}
-	else
+	else {
 		sendFailed = false;
-	// Хук отработал внутри SendInput (так в Windows), а вернулись не все: остальные съел чужой хук - не ждать их.
-	if (replaying > 0 && replaying < sent) {
+		sendFailCount = 0;
+	}
+	// Хук в Windows отрабатывает синхронно внутри SendInput: любой ненулевой остаток replaying сразу после возврата
+	// означает, что чужой хук проглотил клавишу (включая случай sent == 1).
+	if (replaying > 0 && (replaying < sent || (syncSendInput && sent > 0))) {
 		LOG_WARN("hold: {} sent keys did not come back (another program's hook?), not waiting for them", replaying);
 		ReplaysGone();
 		if (!active && !held.empty()) Next();
@@ -385,7 +443,10 @@ inline void OnRelease(unsigned id, bool timeout) {
 		return;
 	}
 	if (replaying == 0) {
-		if (held.empty()) failures = 0; // ответил вовремя, держать было нечего
+		if (held.empty()) {
+			failures = 0; // ответил вовремя, держать было нечего
+			pauseMs = 15 * 1000;
+		}
 		SendBatch();
 	}
 }
@@ -409,7 +470,10 @@ inline void Tick() {
 inline void OnReplayed() {
 	if (replaying > 0 && --replaying == 0) {
 		batchEnded = true;
-		if (!flushing) failures = 0; // порция вернулась вся
+		if (!flushing) {
+			failures = 0; // порция вернулась вся
+			pauseMs = 15 * 1000;
+		}
 	}
 }
 
@@ -429,6 +493,15 @@ inline std::wstring keys;      // клавиши слова (буквы и ци�
 // буквы, а не с четвёртой (Дмитрий, 19.10.2026: "Разве не логичнее их сразу переключать, после ввода последнего
 // символа?"). shortKeys - трёхбуквенные сокращения и расширения файлов из встроенного списка (SetShortKeys): с третьей
 // буквы хук держит клавиши только для них. Только поток хука.
+struct KeyTables {
+	std::unordered_set<std::wstring> forced;
+	std::unordered_set<std::wstring> shortKeys;
+	std::vector<UINT> backslashKeys;
+};
+inline std::atomic<std::shared_ptr<const KeyTables>> g_keyTables;
+inline std::shared_ptr<const KeyTables> CurrentTables() {
+	return g_keyTables.load(std::memory_order_acquire);
+}
 inline std::unordered_set<std::wstring> forced;
 inline std::unordered_set<std::wstring> shortKeys;
 inline ULONGLONG letterAt = 0; // когда набрана последняя буква (FocusIn)
@@ -546,6 +619,21 @@ inline bool HyphenKey(UINT vk, bool shift) {
 	return !shift && (MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR, FocusLayout()) & 0x7FFF) == L'-';
 }
 
+// AltGr (LCtrl+RAlt) в текущей раскладке даёт небуквенный печатный знак (типографская раскладка Бирмана: « » — €):
+// это граница/кавычка, а не диакритическая буква внутри слова (польская ą).
+inline bool AltGrPunct(UINT vk, bool shift) {
+	HKL lay = FocusLayout();
+	if (!lay) return false;
+	const UINT sc = MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, lay);
+	BYTE state[256] = {};
+	state[VK_CONTROL] = 0x80;
+	state[VK_MENU] = 0x80;
+	if (shift) state[VK_SHIFT] = 0x80;
+	wchar_t buf[8] = {};
+	const int n = ToUnicodeEx(vk, sc, state, buf, 8, 4, lay);
+	return n == 1 && buf[0] >= L' ' && !IsCharAlphaW(buf[0]) && !iswdigit(buf[0]);
+}
+
 // Нажатие, которое движок получает как набор (не пробел). true - в слово добавилась буква. repeat - автоповтор
 // зажатой клавиши: так слова не набирают ("ааааа", W в игре), слово - не наш случай (не считать буквы автоповтора, а
 // с ними и придерживать пробел после них). altGr - сочетание с Ctrl и Alt сразу: так набирают буквы с AltGr.
@@ -591,8 +679,12 @@ inline bool Track(UINT vk, bool shift, bool caps, bool command, bool repeat = fa
 	// AltGr (польская ą) - часть слова: такое слово не наше, как и было.
 	if (command) {
 		if (altGr) {
-			word.clear();
-			broken = true;
+			if (AltGrPunct(vk, shift))
+				ResetWord();
+			else {
+				word.clear();
+				broken = true;
+			}
 		}
 		else
 			ResetWord();
@@ -620,7 +712,9 @@ inline bool Track(UINT vk, bool shift, bool caps, bool command, bool repeat = fa
 		return false;
 	}
 	// Обратная косая черта (backslashKeys): дальше - не наше слово, пока её не сотрут (backslash).
-	if (!shift && std::ranges::find(backslashKeys, vk) != backslashKeys.end()) {
+	const auto keyTables = CurrentTables();
+	const auto& bsKeys = keyTables ? keyTables->backslashKeys : backslashKeys;
+	if (!shift && std::ranges::find(bsKeys, vk) != bsKeys.end()) {
 		if (backslash < 0) backslash = (int)word.size();
 		word.push_back(false);
 		keys.push_back((wchar_t)vk);
@@ -664,10 +758,9 @@ inline bool Track(UINT vk, bool shift, bool caps, bool command, bool repeat = fa
 	return false;
 }
 
-// Слова "Переключать всегда" - клавишами в раскладках layouts (в той, где слово набирается: mofii - английская, грок -
-// русская); регистр не важен - Shift не в счёт.
-inline void SetForced(const std::vector<std::wstring>& words, const std::vector<HKL>& layouts) {
-	forced.clear();
+// Сборка таблиц клавиш для хука (вызывается на GUI-потоке при загрузке конфига или смене правил).
+inline std::unordered_set<std::wstring> BuildForced(const std::vector<std::wstring>& words, const std::vector<HKL>& layouts) {
+	std::unordered_set<std::wstring> out;
 	for (const auto& w : words) {
 		for (HKL lay : layouts) {
 			std::wstring k;
@@ -679,15 +772,14 @@ inline void SetForced(const std::vector<std::wstring>& words, const std::vector<
 				}
 				k.push_back((wchar_t)LOBYTE(s));
 			}
-			if (!k.empty()) forced.insert(k);
+			if (!k.empty()) out.insert(k);
 		}
 	}
+	return out;
 }
-// Трёхбуквенные сокращения и расширения файлов из списка (Rules: shortEn, shortRu), а также двухбуквенные с дефисом
-// ("ШЗ-" - IP-, "ГШ-" - UI-, "BG-" - ИП-) - клавишами в раскладках layouts: на третьей клавише хук держит нажатия только
-// для них (четыре и больше клавиш держит EarlyPoint).
-inline void SetShortKeys(const std::vector<std::wstring>& words, const std::vector<HKL>& layouts) {
-	shortKeys.clear();
+
+inline std::unordered_set<std::wstring> BuildShortKeys(const std::vector<std::wstring>& words, const std::vector<HKL>& layouts) {
+	std::unordered_set<std::wstring> out;
 	for (const auto& raw : words) {
 		if (raw.size() != 2 && raw.size() != 3) continue;
 		const std::wstring w = raw.size() == 2 ? raw + L'-' : raw;
@@ -701,30 +793,77 @@ inline void SetShortKeys(const std::vector<std::wstring>& words, const std::vect
 				}
 				k.push_back((wchar_t)LOBYTE(s));
 			}
-			if (!k.empty()) shortKeys.insert(k);
+			if (!k.empty()) out.insert(k);
 		}
 	}
+	return out;
 }
-// Клавиши "\" во всех раскладках layouts (backslashKeys).
-inline void SetBackslash(const std::vector<HKL>& layouts) {
-	backslashKeys.clear();
+
+inline std::vector<UINT> BuildBackslash(const std::vector<HKL>& layouts) {
+	std::vector<UINT> out;
 	for (UINT vk = 0x30; vk <= 0xFE && !layouts.empty(); vk++) {
 		bool all = true;
 		for (HKL lay : layouts) all = all && (MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR, lay) & 0x7FFF) == L'\\';
-		if (all) backslashKeys.push_back(vk);
+		if (all) out.push_back(vk);
 	}
+	return out;
+}
+
+inline void PublishKeyTables() {
+	auto t = std::make_shared<KeyTables>();
+	t->forced = forced;
+	t->shortKeys = shortKeys;
+	t->backslashKeys = backslashKeys;
+	g_keyTables.store(std::move(t), std::memory_order_release);
+}
+
+// Собрать все таблицы клавиш на потоке GUI и атомарно подменить для хука.
+inline void RebuildKeyTables(const std::vector<std::string>& forcedUtf8,
+                             const std::unordered_set<std::wstring>& shortEn,
+                             const std::unordered_set<std::wstring>& shortRu,
+                             const std::vector<HKL>& layouts) {
+	std::vector<std::wstring> forcedWords;
+	forcedWords.reserve(forcedUtf8.size());
+	for (const auto& e : forcedUtf8) forcedWords.push_back(StrUtils::Convert(e));
+	std::vector<std::wstring> shorts;
+	shorts.reserve(shortEn.size() + shortRu.size());
+	for (const auto& w : shortEn) shorts.push_back(w);
+	for (const auto& w : shortRu) shorts.push_back(w);
+	auto t = std::make_shared<KeyTables>();
+	t->forced = BuildForced(forcedWords, layouts);
+	t->shortKeys = BuildShortKeys(shorts, layouts);
+	t->backslashKeys = BuildBackslash(layouts);
+	g_keyTables.store(std::move(t), std::memory_order_release);
+}
+
+// Слова "Переключать всегда" - клавишами в раскладках layouts (для тестов).
+inline void SetForced(const std::vector<std::wstring>& words, const std::vector<HKL>& layouts) {
+	forced = BuildForced(words, layouts);
+	PublishKeyTables();
+}
+inline void SetShortKeys(const std::vector<std::wstring>& words, const std::vector<HKL>& layouts) {
+	shortKeys = BuildShortKeys(words, layouts);
+	PublishKeyTables();
+}
+inline void SetBackslash(const std::vector<HKL>& layouts) {
+	backslashKeys = BuildBackslash(layouts);
+	PublishKeyTables();
 }
 // Набрано слово "Переключать всегда" целиком (клавишами): спросить движок сейчас.
 inline bool ForcedPoint() {
-	return !broken && backslash < 0 && !forced.empty() && forced.contains(keys);
+	const auto t = CurrentTables();
+	const auto& set = t ? t->forced : forced;
+	return !broken && backslash < 0 && !set.empty() && set.contains(keys);
 }
 
 // Буква, после которой движок может переключить посреди слова (AutoSwitch::DecideEarly, KnownShortEarly): с четвёртой по
 // восьмую (AutoSwitch::kEarlyMin, kEarlyMax; ПРОПИСНЫМИ - с пятой, kCapsEarlyMin), а для трёхбуквенных сокращений и
 // расширений из встроенного списка - на третьей, пока он не сказал, что в этом слове больше нечего.
 inline bool EarlyPoint() {
+	const auto t = CurrentTables();
+	const auto& set = t ? t->shortKeys : shortKeys;
 	return !broken && backslash < 0 && !hasDigits && !earlyDone &&
-		((word.size() >= 4 && word.size() <= 8) || (word.size() == 3 && !shortKeys.empty() && shortKeys.contains(keys)));
+		((word.size() >= 4 && word.size() <= 8) || (word.size() == 3 && !set.empty() && set.contains(keys)));
 }
 
 // Первые n клавиш слова могут быть ДВумя ЗАглавными: две заглавные, потом строчная (от трёх; дальше не смотрим: знак с

@@ -12,6 +12,7 @@
 // Набранное проверяется ещё и словарём (Typed): редкого слова в списке может не быть. Нет списка для языка - Unknown.
 #pragma once
 
+#include "ShortWords.h"
 #include "WinDictionary.h"
 
 #include <algorithm>
@@ -243,8 +244,25 @@ inline bool There(const std::wstring& letters, const std::wstring& language) {
 
 // Слово в словаре языка или (от четырёх букв, обычного регистра) в списке частых слов (words_<lang>_common.txt:
 // "яндекс", "вайлдберриз", "ютуб", "бэкап", "github", "ozon", которых может не быть в словаре Windows).
+// Если системного словаря Windows нет (Unknown - например LTSC или нет языкового пакета) и есть встроенные списки
+// языка (words_<lang>.txt), решаем по встроенным спискам и ShortWords.
 inline SpellCheck::Result CheckWord(const std::wstring& word, const std::wstring& language) {
 	const auto r = SpellCheck::CheckAnyCase(word, language);
+	if (r == SpellCheck::Result::Unknown && Available(language)) {
+		if (word.empty()) return SpellCheck::Result::NotWord;
+		for (size_t i = 0; i < word.size(); i++) {
+			if (!IsCharAlphaW(word[i])) return SpellCheck::Result::NotWord;
+			if (i > 0 && IsCharUpperW(word[i])) return SpellCheck::Result::NotWord;
+		}
+		const std::wstring l = Lower(word);
+		if (l.size() == 1)
+			return ShortWords::OneLetter(l, language) ? SpellCheck::Result::Word : SpellCheck::Result::NotWord;
+		if (l.size() == 2)
+			return ShortWords::Frequent(l, language) ? SpellCheck::Result::Word : SpellCheck::Result::NotWord;
+		return (IsWord(l, language, false) || (l.size() == 3 && ShortWords::Frequent(l, language)) ||
+		        (language.starts_with(L"en") && SpellCheck::CapitalizedEnglish(l)))
+			? SpellCheck::Result::Word : SpellCheck::Result::NotWord;
+	}
 	if (r != SpellCheck::Result::NotWord || word.size() < 4) return r;
 	for (size_t i = 0; i < word.size(); i++) {
 		if (!IsCharAlphaW(word[i])) return r;
@@ -255,6 +273,24 @@ inline SpellCheck::Result CheckWord(const std::wstring& word, const std::wstring
 
 inline SpellCheck::Result CheckWordEvenCaps(const std::wstring& word, const std::wstring& language) {
 	const auto r = SpellCheck::CheckAnyCaseEvenCaps(word, language);
+	if (r == SpellCheck::Result::Unknown && Available(language)) {
+		if (word.empty()) return SpellCheck::Result::NotWord;
+		bool lower = false, upperAfter0 = false;
+		for (size_t i = 0; i < word.size(); i++) {
+			if (!IsCharAlphaW(word[i])) return SpellCheck::Result::NotWord;
+			if (IsCharLowerW(word[i])) lower = true;
+			else if (i > 0) upperAfter0 = true;
+		}
+		if (lower && upperAfter0) return SpellCheck::Result::NotWord;
+		const std::wstring l = Lower(word);
+		if (l.size() == 1)
+			return ShortWords::OneLetter(l, language) ? SpellCheck::Result::Word : SpellCheck::Result::NotWord;
+		if (l.size() == 2)
+			return ShortWords::Frequent(l, language) ? SpellCheck::Result::Word : SpellCheck::Result::NotWord;
+		return (IsWord(l, language, false) || (l.size() == 3 && ShortWords::Frequent(l, language)) ||
+		        (language.starts_with(L"en") && SpellCheck::CapitalizedEnglish(l)))
+			? SpellCheck::Result::Word : SpellCheck::Result::NotWord;
+	}
 	if (r != SpellCheck::Result::NotWord || word.size() < 4) return r;
 	bool lower = false, upperAfter0 = false;
 	for (size_t i = 0; i < word.size(); i++) {

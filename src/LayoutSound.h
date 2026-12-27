@@ -35,8 +35,15 @@ class LayoutSound {
 	// (в простое нет открытых аудиохэндлов). Не-PCM WAV или ошибка инициализации (Windows 7) - запасной PlaySoundW.
 	std::mutex m_mtx;
 	std::condition_variable m_cv;
-	std::vector<char> m_pending;
+	struct PlayRequest {
+		std::wstring path;
+		int volume = 0;
+		int bluetoothMs = 200;
+	};
+	PlayRequest m_pendingReq;
 	bool m_hasPending = false;
+	bool m_clearCache = false;
+	bool m_stopNow = false;
 	bool m_quit = false;
 	std::atomic<uint64_t> m_gen{ 0 };
 	HANDLE m_wake = nullptr;
@@ -50,7 +57,7 @@ public:
 		size_t size = 0;
 	};
 
-	// Разобрать WAV (PCM 8/16/24/32 бит) из памяти для WASAPI; не PCM или битый - false.
+	// Разобрать WAV (PCM 8/16/24/32 бит или IEEE float 32 бит) из памяти для WASAPI; не PCM/float или битый - false.
 	static bool ParsePcm(const std::vector<char>& wav, PcmWav& out) {
 		out = {};
 		if (wav.size() < 12 || memcmp(wav.data(), "RIFF", 4) != 0 || memcmp(wav.data() + 8, "WAVE", 4) != 0) return false;
@@ -67,10 +74,12 @@ public:
 				hasFmt = true;
 			}
 			else if (memcmp(wav.data() + at, "data", 4) == 0) {
-				if (!hasFmt || out.fmt.wFormatTag != WAVE_FORMAT_PCM || out.fmt.nChannels == 0 ||
-				    out.fmt.nSamplesPerSec == 0 || out.fmt.nBlockAlign == 0 ||
-				    (out.fmt.wBitsPerSample != 8 && out.fmt.wBitsPerSample != 16 &&
-				     out.fmt.wBitsPerSample != 24 && out.fmt.wBitsPerSample != 32))
+				const bool okPcm = out.fmt.wFormatTag == WAVE_FORMAT_PCM &&
+					(out.fmt.wBitsPerSample == 8 || out.fmt.wBitsPerSample == 16 ||
+					 out.fmt.wBitsPerSample == 24 || out.fmt.wBitsPerSample == 32);
+				const bool okFloat = out.fmt.wFormatTag == 3 /*WAVE_FORMAT_IEEE_FLOAT*/ && out.fmt.wBitsPerSample == 32;
+				if (!hasFmt || (!okPcm && !okFloat) || out.fmt.nChannels == 0 ||
+				    out.fmt.nSamplesPerSec == 0 || out.fmt.nBlockAlign == 0)
 					return false;
 				out.data = wav.data() + body;
 				out.size = size - (size % out.fmt.nBlockAlign);
@@ -230,7 +239,7 @@ private:
 		return s;
 	}
 
-	// Громкость volume % - уменьшением отсчётов; не PCM 8/16 бит - false (тогда как есть).
+	// Громкость volume % - уменьшением отсчётов (PCM 8/16/24/32 бит и IEEE float 32 бит); иное - false.
 	static bool Scale(std::vector<char>& wav, int volume) {
 		if (wav.size() < 12 || memcmp(wav.data(), "RIFF", 4) != 0 || memcmp(wav.data() + 8, "WAVE", 4) != 0) return false;
 		WORD format = 0, bits = 0;
@@ -246,7 +255,17 @@ private:
 				memcpy(&bits, wav.data() + body + 14, 2);
 			}
 			else if (memcmp(id, "data", 4) == 0) {
-				if (format != WAVE_FORMAT_PCM || (bits != 8 && bits != 16)) return false;
+				if (format == 3 /*WAVE_FORMAT_IEEE_FLOAT*/ && bits == 32) {
+					const float gain = volume / 100.0f;
+					for (size_t i = body; i + 3 < body + size; i += 4) {
+						float s;
+						memcpy(&s, wav.data() + i, 4);
+						s *= gain;
+						memcpy(wav.data() + i, &s, 4);
+					}
+					return true;
+				}
+				if (format != WAVE_FORMAT_PCM) return false;
 				if (bits == 16) {
 					for (size_t i = body; i + 1 < body + size; i += 2) {
 						short s;
@@ -254,14 +273,35 @@ private:
 						s = (short)(s * volume / 100);
 						memcpy(wav.data() + i, &s, 2);
 					}
+					return true;
 				}
-				else {
+				if (bits == 8) {
 					for (size_t i = body; i < body + size; i++) {
 						int s = (unsigned char)wav[i] - 128;
 						wav[i] = (char)(unsigned char)(s * volume / 100 + 128);
 					}
+					return true;
 				}
-				return true;
+				if (bits == 24) {
+					for (size_t i = body; i + 2 < body + size; i += 3) {
+						int32_t s = (int32_t)((uint8_t)wav[i] | ((uint8_t)wav[i + 1] << 8) | ((int8_t)wav[i + 2] << 16));
+						s = (int32_t)((int64_t)s * volume / 100);
+						wav[i] = (char)(s & 0xFF);
+						wav[i + 1] = (char)((s >> 8) & 0xFF);
+						wav[i + 2] = (char)((s >> 16) & 0xFF);
+					}
+					return true;
+				}
+				if (bits == 32) {
+					for (size_t i = body; i + 3 < body + size; i += 4) {
+						int32_t s;
+						memcpy(&s, wav.data() + i, 4);
+						s = (int32_t)((int64_t)s * volume / 100);
+						memcpy(wav.data() + i, &s, 4);
+					}
+					return true;
+				}
+				return false;
 			}
 			at = body + size + (size & 1);
 		}
@@ -284,6 +324,10 @@ private:
 		m_thread = std::thread([this] { WorkerLoop(); });
 	}
 
+	void WaitWake(DWORD ms) const {
+		if (m_wake) WaitForSingleObject(m_wake, ms);
+		else Sleep(ms);
+	}
 	void PlayFallback(std::vector<char> wav) {
 		PlaySoundW(nullptr, nullptr, 0);
 		m_fallbackWav = std::move(wav);
@@ -358,7 +402,7 @@ private:
 			}
 			const UINT32 avail = bufferFrames > padding ? bufferFrames - padding : 0;
 			if (avail == 0) {
-				WaitForSingleObject(m_wake, periodMs);
+				WaitWake(periodMs);
 				continue;
 			}
 			const UINT32 chunk = (UINT32)(std::min<size_t>)(avail, totalFrames - written);
@@ -390,10 +434,10 @@ private:
 				if (FAILED(client->GetCurrentPadding(&padding))) break;
 				if (padding == 0) {
 					// Движок забрал последний кадр из буфера: даём ему дойти до выхода (с учётом задержки потока).
-					WaitForSingleObject(m_wake, drainMs);
+					WaitWake(drainMs);
 					break;
 				}
-				WaitForSingleObject(m_wake, periodMs);
+				WaitWake(periodMs);
 			}
 			client->Stop();
 		}
@@ -403,82 +447,96 @@ private:
 	void WorkerLoop() {
 		const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 		for (;;) {
-			std::vector<char> wav;
+			PlayRequest req;
+			bool hasReq = false, clearCache = false, stopNow = false;
 			uint64_t gen = 0;
 			{
 				std::unique_lock lock(m_mtx);
-				m_cv.wait(lock, [this] { return m_quit || m_hasPending; });
+				m_cv.wait(lock, [this] { return m_quit || m_hasPending || m_clearCache || m_stopNow; });
 				if (m_quit) break;
-				wav = std::move(m_pending);
-				m_hasPending = false;
+				clearCache = std::exchange(m_clearCache, false);
+				stopNow = std::exchange(m_stopNow, false);
+				if (m_hasPending) {
+					req = std::move(m_pendingReq);
+					m_hasPending = false;
+					hasReq = true;
+				}
 				gen = m_gen.load(std::memory_order_acquire);
 				if (m_wake) ResetEvent(m_wake);
 			}
+			if (stopNow) {
+				PlaySoundW(nullptr, nullptr, 0);
+				m_fallbackWav.clear();
+			}
+			if (clearCache) m_cache.clear();
+			if (!hasReq || m_gen.load(std::memory_order_acquire) != gen) continue;
+
+			// Всё чтение диска, масштабирование PCM и COM-проверка Bluetooth (SlowStart) - на рабочем потоке звука,
+			// чтобы затыки audiosrv/Bluetooth/диска никогда не вешали главный GUI-поток трея и флажков.
+			const wchar_t* slow = SlowStart();
 			if (m_gen.load(std::memory_order_acquire) != gen) continue;
-			if (!PlayWasapi(wav, gen) && m_gen.load(std::memory_order_acquire) == gen) {
-				PlayFallback(std::move(wav));
+			const int wake = !slow ? 0 : Remote(slow) ? kWakeMs : req.bluetoothMs;
+			const std::wstring key = req.path + L"|" + std::to_wstring(req.volume) +
+			                         (slow ? std::wstring(L"|") + slow + L"|" + std::to_wstring(wake) : L"");
+			auto it = m_cache.find(key);
+			if (it == m_cache.end()) {
+				std::ifstream f(req.path, std::ios::binary);
+				std::vector<char> wav((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+				if (wav.empty()) continue;
+				if (req.volume < 100 && !Scale(wav, req.volume)) {
+					LOG_ANY(L"sound: {} as is (unsupported WAV format)", req.path);
+					PlayFallback(std::move(wav));
+					continue;
+				}
+				if (slow) {
+					if (Remote(slow)) Soften(wav);
+					// Тишина после звука нужна и для Bluetooth, и для RDP с прямым WASAPI: иначе короткий 40 мс
+					// switch.wav обрубается client->Stop() раньше, чем rdpsnd отправит пакет (Владимир, 09.12.2026).
+					if (auto padded = WithSilence(wav, wake, kTailMs); (wake > 0 || kTailMs > 0) && !padded.empty())
+						wav = std::move(padded);
+				}
+				it = m_cache.emplace(key, std::move(wav)).first;
+			}
+			if (slow && Remote(slow)) {
+				LOG_ANY(L"sound: {} at {}%, {} ms of silence first ({}), {} ms after, softened", req.path, req.volume, wake, slow, kTailMs);
+			}
+			else if (slow) {
+				LOG_ANY(L"sound: {} at {}%, {} ms of silence first ({}), {} ms after", req.path, req.volume, wake, slow, kTailMs);
+			}
+			else {
+				LOG_ANY(L"sound: {} at {}%", req.path, req.volume);
+			}
+			if (m_gen.load(std::memory_order_acquire) != gen) continue;
+			if (!PlayWasapi(it->second, gen) && m_gen.load(std::memory_order_acquire) == gen) {
+				PlayFallback(it->second);
 			}
 		}
 		PlaySoundW(nullptr, nullptr, 0);
 		m_fallbackWav.clear();
+		m_cache.clear();
 		if (SUCCEEDED(co)) CoUninitialize();
 	}
 
-	void StopPlayback() {
+	void StopPlayback(bool clearCache = false) {
 		{
 			std::lock_guard lock(m_mtx);
 			m_gen.fetch_add(1, std::memory_order_acq_rel);
 			m_hasPending = false;
-			m_pending.clear();
+			m_stopNow = true;
+			if (clearCache) m_clearCache = true;
 			if (m_wake) SetEvent(m_wake);
 		}
-		PlaySoundW(nullptr, nullptr, 0);
+		m_cv.notify_one();
 	}
 
 	void Play(const std::wstring& path, int volume) {
 		volume = std::clamp(volume, 0, 100);
 		if (path.empty() || volume == 0) return;
-		const wchar_t* slow = SlowStart();
-		const int wake = !slow ? 0 : Remote(slow) ? kWakeMs : std::clamp(conf_get_unsafe()->sound_bluetooth_ms, 0, 3000);
-		const std::wstring key = path + L"|" + std::to_wstring(volume) +
-		                         (slow ? std::wstring(L"|") + slow + L"|" + std::to_wstring(wake) : L"");
-		auto it = m_cache.find(key);
-		if (it == m_cache.end()) {
-			std::ifstream f(path, std::ios::binary);
-			std::vector<char> wav((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-			if (wav.empty()) return;
-			if (volume < 100 && !Scale(wav, volume)) {
-				LOG_ANY(L"sound: {} as is (not PCM 8/16 bit)", path);
-				if (!PlaySoundW(path.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT)) {
-					LOG_WARN("sound: PlaySoundW file failed (err={})", GetLastError());
-				}
-				return;
-			}
-			if (slow) {
-				if (Remote(slow)) Soften(wav);
-				// Тишина после звука нужна и для Bluetooth, и для RDP с прямым WASAPI: иначе короткий 40 мс
-				// switch.wav обрубается client->Stop() раньше, чем rdpsnd отправит пакет (Владимир, 09.12.2026).
-				if (auto padded = WithSilence(wav, wake, kTailMs); (wake > 0 || kTailMs > 0) && !padded.empty())
-					wav = std::move(padded);
-			}
-			it = m_cache.emplace(key, std::move(wav)).first;
-		}
-		// Пояснения - строками в самом вызове: в отчёте для разработчика (безопасный журнал) собранные на ходу строки
-		// скрываются (ревью 18.10.2026).
-		if (slow && Remote(slow)) {
-			LOG_ANY(L"sound: {} at {}%, {} ms of silence first ({}), {} ms after, softened", path, volume, wake, slow, kTailMs);
-		}
-		else if (slow) {
-			LOG_ANY(L"sound: {} at {}%, {} ms of silence first ({}), {} ms after", path, volume, wake, slow, kTailMs);
-		}
-		else {
-			LOG_ANY(L"sound: {} at {}%", path, volume);
-		}
-		// Из памяти в отдельном рабочем потоке (WASAPI); следующий звук прерывает этот, буфер в кэше живёт дальше.
+		const int btMs = std::clamp(conf_get_unsafe()->sound_bluetooth_ms, 0, 3000);
 		EnsureWorker();
 		{
 			std::lock_guard lock(m_mtx);
-			m_pending = it->second;
+			m_pendingReq = { path, volume, btMs };
 			m_hasPending = true;
 			m_gen.fetch_add(1, std::memory_order_acq_rel);
 			if (m_wake) SetEvent(m_wake);
@@ -518,10 +576,9 @@ public:
 		Play(Find({ L"fix" }), conf_get_unsafe()->sound_fix);
 	}
 
-	// Настройки перечитаны: файлы могли смениться. Звук останавливается, кэш очищается.
+	// Настройки перечитаны: файлы могли смениться. Звук останавливается, кэш очищается на рабочем потоке.
 	void Reset() {
-		StopPlayback();
-		m_cache.clear();
+		StopPlayback(true);
 	}
 	~LayoutSound() {
 		m_gen.fetch_add(1, std::memory_order_acq_rel);
@@ -529,7 +586,7 @@ public:
 			std::lock_guard lock(m_mtx);
 			m_quit = true;
 			m_hasPending = false;
-			m_pending.clear();
+			m_pendingReq = {};
 		}
 		if (m_wake) SetEvent(m_wake);
 		m_cv.notify_one();

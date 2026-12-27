@@ -73,12 +73,24 @@ public:
 
 	void Start(HWND notify) {
 		m_state->notify = notify;
-		std::thread([st = m_state] { Run(st); }).detach();
+		m_state->stop = false;
+		m_state->done = false;
+		m_thread = std::thread([st = m_state] { Run(st); });
 	}
 	void Stop() {
-		std::lock_guard lock(m_state->mtx);
-		m_state->stop = true;
-		m_state->cv.notify_one();
+		{
+			std::lock_guard lock(m_state->mtx);
+			m_state->stop = true;
+			m_state->cv.notify_one();
+		}
+		if (m_thread.joinable()) {
+			std::unique_lock lock(m_state->mtx);
+			const bool finished = m_state->doneCv.wait_for(lock, std::chrono::milliseconds(1000),
+				[&] { return m_state->done; });
+			lock.unlock();
+			if (finished) m_thread.join();
+			else m_thread.detach();
+		}
 	}
 	void Ask(const Request& req) {
 		std::lock_guard lock(m_state->mtx);
@@ -95,13 +107,16 @@ private:
 	struct State {
 		std::mutex mtx;
 		std::condition_variable cv;
+		std::condition_variable doneCv;
 		Request req;
 		bool has = false;
 		bool stop = false;
+		bool done = false;
 		Result res;
 		HWND notify = nullptr;
 	};
 	std::shared_ptr<State> m_state = std::make_shared<State>();
+	std::thread m_thread;
 
 	static void Run(std::shared_ptr<State> st) {
 		CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -168,6 +183,11 @@ private:
 			s_focusCache = {};
 		}
 		CoUninitialize();
+		{
+			std::lock_guard lock(st->mtx);
+			st->done = true;
+		}
+		st->doneCv.notify_all();
 	}
 
 	// Браузер: каретка, если в фокусе поле ввода, и она в нём и в видимой части страницы; detail - для журнала.
@@ -308,6 +328,8 @@ private:
 
 	static bool Msaa(HWND focus, RECT& rc) {
 		if (!focus) return false;
+		// Защита от зависшего окна: AccessibleObjectFromWindow не имеет таймаута и вешал бы флажок везде.
+		if (!SendMessageTimeoutW(focus, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 150, nullptr)) return false;
 		CComPtr<IAccessible> acc;
 		if (FAILED(AccessibleObjectFromWindow(focus, (DWORD)OBJID_CARET, IID_IAccessible, (void**)&acc)) || !acc) {
 			return false;
@@ -801,6 +823,14 @@ public:
 		m_probe.Stop();
 		if (m_wnd) DestroyWindow(m_wnd);
 		s_inst = nullptr;
+	}
+
+	// Горизонтальный clamp: флажок не обрезается у правого/левого края рабочей области и не уезжает на соседний монитор.
+	static int ClampX(int x, const RECT& bbox, const RECT& work) {
+		const int minX = work.left - bbox.left;
+		const int maxX = work.right - bbox.right;
+		if (minX > maxX) return minX;
+		return std::clamp(x, minX, maxX);
 	}
 
 	// Сообщение о раскладке (WM_LayNotif): lay - новая; 0 - перечитать настройки (окно настроек, вкл./выкл.).
@@ -1358,7 +1388,7 @@ private:
 		}
 
 		// Под кареткой (или над ней - caret_flag_place), левым краем у неё. Не помещается у края рабочей
-		// области - с другой стороны строки.
+		// области - с другой стороны строки; по X зажат в пределах рабочей области монитора.
 		int s = std::max(1, MulDiv(1, dpiX, 96));
 		int x = caret.left - m_bbox.left;
 		int below = caret.bottom + 2 * s - m_bbox.top;
@@ -1369,6 +1399,7 @@ private:
 		if (MonitorFromPoint({ caret.left, caret.top }, MONITOR_DEFAULTTONULL) && GetMonitorInfoW(mon, &mi)) {
 			if (wantAbove && above + m_bbox.top < mi.rcWork.top) y = below;
 			if (!wantAbove && below + m_bbox.bottom > mi.rcWork.bottom) y = above;
+			x = ClampX(x, m_bbox, mi.rcWork);
 		}
 		SetWindowPos(m_wnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
 		if (Reporting()) Report(std::string("shown (") + how + ")" + Where(fg), std::format(": caret ({},{})-({},{}), flag at ({},{}), {} px, visible {}",
@@ -1376,7 +1407,8 @@ private:
 		m_visible = true;
 		m_shownFg = fg;
 		if (conf_get_unsafe()->caret_flag == 2) {
-			auto left = m_showUntil > GetTickCount64() ? m_showUntil - GetTickCount64() : 0;
+			const ULONGLONG now = GetTickCount64();
+			const ULONGLONG left = m_showUntil > now ? m_showUntil - now : 0;
 			SetTimer(m_wnd, TimerBrief, (UINT)left + 20, nullptr);
 		}
 	}

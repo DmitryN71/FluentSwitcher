@@ -14,6 +14,7 @@ LRESULT CALLBACK Hooker::HookerKeyboard::LowLevelKeyboardProc(
 	Message_Hotkey msg_hotkey;
 	bool need_disable_event = false;
 	bool held_event = false; // придержано (KeyHold.h): в программу не идёт
+	bool skip_our_key = false; // c_MyInjectedId: не будить CaretFlagPoke / WM_CapsLockNotif
 
 	auto process = [&]() {
 
@@ -60,6 +61,7 @@ LRESULT CALLBACK Hooker::HookerKeyboard::LowLevelKeyboardProc(
 
 		if (k->dwExtraInfo == c_MyInjectedId) {
 			LOG_ANY(L"skip our keys");
+			skip_our_key = true;
 			return;
 		}
 
@@ -427,8 +429,9 @@ LRESULT CALLBACK Hooker::HookerKeyboard::LowLevelKeyboardProc(
 				if (check && vkCode != VK_SPACE) {
 					// Enter или Tab сразу после такого слова: они действуют сразу (сообщение уходит, курсор в другое
 					// поле), поэтому ждут сами - сначала исправляется слово, потом клавиша уходит в программу вместе
-					// с придержанными. "+" - так же.
+					// с придержанными. "+" - так же. Откатить curKeys, иначе повторное проигрывание посчитается IsHold().
 					LOG_ANY("hold: Enter / Tab / + waits for the word check");
+					curKeys.Update(vkCode, false, isInjected);
 					const unsigned id = KeyHold::Start();
 					KeyHold::Hold(*k, true);
 					held_event = true;
@@ -443,27 +446,16 @@ LRESULT CALLBACK Hooker::HookerKeyboard::LowLevelKeyboardProc(
 			}
 			else {
 				const bool command = curk.HasMod(VK_CONTROL) || curk.HasMod(VK_MENU) || curk.HasMod(VKE_WIN);
-				// Слова "Переключать всегда" - клавишами (KeyHold::SetForced), и клавиши "\" (SetBackslash), заново при новых
-				// настройках (там и выученные слова, и раскладки) - до Track: черту узнаёт и первое же нажатие.
-				// И после новых списков (Rules::Set): сокращения из файла правил.
-				static std::shared_ptr<const ProgramConfig> forcedFrom;
-				static const Rules::Lists* rulesFrom = nullptr;
-				if (forcedFrom != cfg || rulesFrom != &Rules::Current()) {
-					forcedFrom = cfg;
-					rulesFrom = &Rules::Current();
-					std::vector<std::wstring> words;
-					for (const auto& e : cfg->autoswitch_force) words.push_back(StrUtils::Convert(e));
-					std::vector<HKL> lays;
-					for (HKL l : cfg->layouts_info.EnabledLayouts()) lays.push_back(l);
-					KeyHold::SetForced(words, lays);
-					std::vector<std::wstring> shorts;
-					for (const auto& w : rulesFrom->shortEn) shorts.push_back(w);
-					for (const auto& w : rulesFrom->shortRu) shorts.push_back(w);
-					KeyHold::SetShortKeys(shorts, lays);
-					KeyHold::SetBackslash(lays);
-				}
+				const bool altGr = curk.HasKey(VK_LCONTROL, true) && curk.HasKey(VK_RMENU, true) &&
+					!curk.HasKey(VK_RCONTROL, true) && !curk.HasKey(VK_LMENU, true) && !curk.HasMod(VKE_WIN);
+				// Закрывающий знак через AltGr (например, "»" в раскладке Бирмана) после слова: проверить слово до ResetWord.
+				const bool altGrCloseSign = altGr && !KeyHold::broken && !KeyHold::hasDigits && KeyHold::word.size() >= 2 &&
+					g_enabled.IsEnabled() && cfg->autoswitch && KeyHold::CanStart() &&
+					KeyHold::AltGrPunct(vkCode, curk.HasMod(VK_SHIFT));
+				// Таблицы клавиш (forced, shortKeys, backslashKeys) предрассчитываются на GUI-потоке при загрузке
+				// конфига и обновлении правил (KeyHold::RebuildKeyTables) - внутри WH_KEYBOARD_LL только чтение.
 				const bool letter = KeyHold::Track(vkCode, curk.HasMod(VK_SHIFT), iscaps == 1, command, curKeys.IsHold(),
-					curk.HasMod(VK_CONTROL) && curk.HasMod(VK_MENU), isInjected && !replayed, k->dwExtraInfo);
+					altGr, isInjected && !replayed, k->dwExtraInfo);
 				// Слово "Переключать всегда" набрано целиком - и без "Не ждать конца слова", с любой буквы (KeyHold::ForcedPoint).
 				early = letter && cfg->autoswitch && g_enabled.IsEnabled() && KeyHold::CanStart() &&
 					((cfg->autoswitch_early && KeyHold::EarlyPoint()) || KeyHold::ForcedPoint());
@@ -486,7 +478,8 @@ LRESULT CALLBACK Hooker::HookerKeyboard::LowLevelKeyboardProc(
 				const bool hyphenCaps = capsShape && !command && g_enabled.IsEnabled() && KeyHold::CanStart() &&
 					KeyHold::HyphenKey(vkCode, curk.HasMod(VK_SHIFT));
 				const bool signCaps = (signKey && capsShape && !KeyHold::LetterHere(vkCode)) || hyphenCaps;
-				const bool signAuto = signKey && !KeyHold::hasDigits && cfg->autoswitch && KeyHold::word.size() >= 2;
+				const bool signAuto = (signKey && !KeyHold::hasDigits && cfg->autoswitch && KeyHold::word.size() >= 2) ||
+					altGrCloseSign;
 				sign = (signCaps || signAuto) && canHold() && (autoswitchHere() || (signCaps && !KeyHold::LatinLayout()));
 				hold = early || sign;
 				if (hold) {
@@ -516,18 +509,12 @@ LRESULT CALLBACK Hooker::HookerKeyboard::LowLevelKeyboardProc(
 	process();
 	KeyHold::AfterKey(); // порция отпущенного вернулась, а на её последней клавише придержка не началась - следующую
 
-	if (held_event) {
-		return 1; // придержано: уйдёт, когда движок исправит слово
+	if (skip_our_key) {
+		return CallNextHookEx(0, nCode, wParam, lParam);
 	}
 
-	CaretFlagPoke(40); // набор и стрелки двигают каретку, Ctrl+Shift меняет раскладку
-
-	// Стрелка CapsLock у флага (flag_capslock): отпустили CapsLock (нажатый руками, наш "Нажать CapsLock", чужой) - он уже
-	// переключился: флаг у текстового курсора - заново и показаться ("ненадолго" - тоже), флаг на указателе - тоже.
-	if (const auto* k = (KBDLLHOOKSTRUCT*)lParam; k->vkCode == VK_CAPITAL && TestFlag(k->flags, LLKHF_UP) &&
-		conf_get_unsafe()->flag_capslock) {
-		CaretFlagPoke(60, true);
-		PostMessage(g_guiHandle, WM_CapsLockNotif, 0, 0);
+	if (held_event) {
+		return 1; // придержано: уйдёт, когда движок исправит слово
 	}
 
 	if (need_disable_event && (g_enabled.IsEnabled() || msg_hotkey.hk == hk_ToggleEnabled)){
@@ -551,6 +538,16 @@ LRESULT CALLBACK Hooker::HookerKeyboard::LowLevelKeyboardProc(
 			if (caps_off.Swallow(up, curKeys.IsHold(), capsOn, hasCmd)) return 1;
 			if (!up) LOG_ANY("capslock: on while capslock_off, letting physical CapsLock turn it off");
 		}
+	}
+
+	CaretFlagPoke(40); // набор и стрелки двигают каретку, Ctrl+Shift меняет раскладку
+
+	// Стрелка CapsLock у флага (flag_capslock): только после caps_off.Swallow, чтобы подавленный физический CapsLock
+	// не мигал флажком.
+	if (const auto* k = (KBDLLHOOKSTRUCT*)lParam; k->vkCode == VK_CAPITAL && TestFlag(k->flags, LLKHF_UP) &&
+		conf_get_unsafe()->flag_capslock) {
+		CaretFlagPoke(60, true);
+		PostGuiMessage(WM_CapsLockNotif, 0, 0);
 	}
 
 	return CallNextHookEx(0, nCode, wParam, lParam);

@@ -196,8 +196,11 @@ HotkeyEditor::HotkeyEditor(wxWindow* parent, const wxString& stored, int slots, 
     : wxPanel(parent), m_sides(sides), m_plain(plain), m_timer(this)
 {
     SetBackgroundColour(parent->GetBackgroundColour());
-    m_values = SplitHotkeys(stored);
+    const std::vector<wxString> parsed = SplitHotkeys(stored);
+    m_values.assign(parsed.begin(), parsed.begin() + std::min(parsed.size(), (size_t)slots));
     m_values.resize(slots);
+    if (parsed.size() > (size_t)slots)
+        m_extra.assign(parsed.begin() + slots, parsed.end());
 
     wxArrayString notes;
     // The longest notes it shows, for the width of the line.
@@ -268,14 +271,17 @@ HotkeyEditor::~HotkeyEditor()
 wxString HotkeyEditor::Value() const
 {
     wxString stored;
-    for (const wxString& one : m_values)
-    {
+    auto add = [&](const wxString& one) {
         if (one.empty())
-            continue;
+            return;
         if (!stored.empty())
             stored += ", ";
         stored += one;
-    }
+    };
+    for (const wxString& one : m_values)
+        add(one);
+    for (const wxString& one : m_extra)
+        add(one);
     return stored;
 }
 
@@ -304,7 +310,15 @@ void HotkeyEditor::Record(int slot)
         g_heldBefore[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
     s_recording = this;
     if (!s_hook)
+    {
         s_hook = SetWindowsHookExW(WH_KEYBOARD_LL, HookProc, GetModuleHandleW(nullptr), 0);
+        if (!s_hook)
+        {
+            Stop();
+            SetNoteLine(m_note, T("Не удалось перехватить клавиши – попробуйте еще раз"), false);
+            return;
+        }
+    }
     m_views[slot]->SetFocus();
     m_views[slot]->SetRecording(true);
     ShowSlot(slot);
@@ -398,7 +412,10 @@ LRESULT CALLBACK HotkeyEditor::HookProc(int code, WPARAM wParam, LPARAM lParam)
         }
         return 1;
     }
-    s_recording->m_recordingSince = k->time;
-    s_recording->m_recorder.Key(k->vkCode, down, k->time);
+    // Используем GetTickCount() как в таймере и Record(): смешивание k->time и GetTickCount() при опережении k->time
+    // на 1 мс давало беззнаковое переполнение и срывало ожидание второго нажатия (#double).
+    const unsigned long now = GetTickCount();
+    s_recording->m_recordingSince = now;
+    s_recording->m_recorder.Key(k->vkCode, down, now);
     return 1; // neither the engine nor Windows sees the keys being recorded
 }

@@ -60,6 +60,7 @@ private:
     static LRESULT CALLBACK HookProc(int code, WPARAM wParam, LPARAM lParam);
 
     std::vector<wxString> m_values;
+    std::vector<wxString> m_extra; // 3-е и далее сочетания из JSON, не показанные в слотах (не затирать при правке)
     std::vector<HotkeyView*> m_views;
     wxStaticText* m_note = nullptr;
     bool m_sides;

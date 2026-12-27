@@ -5,11 +5,24 @@
 #pragma once
 
 #include <windows.h>
+#include <sddl.h>
+
+#pragma comment(lib, "advapi32.lib")
 
 struct ConfigLock {
-	HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\FluentSwitcher.Config");
+	HANDLE mutex = nullptr;
 	bool owned = false;
 	ConfigLock() {
+		SECURITY_ATTRIBUTES sa{ sizeof(sa) };
+		PSECURITY_DESCRIPTOR sd = nullptr;
+		if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+				L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100001;;;AU)", SDDL_REVISION_1, &sd, nullptr)) {
+			sa.lpSecurityDescriptor = sd;
+		}
+		mutex = CreateMutexW(sd ? &sa : nullptr, FALSE, L"Local\\FluentSwitcher.Config");
+		if (sd) LocalFree(sd);
+		if (!mutex && GetLastError() == ERROR_ACCESS_DENIED)
+			mutex = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, L"Local\\FluentSwitcher.Config");
 		if (mutex) {
 			const DWORD r = WaitForSingleObject(mutex, 3000);
 			owned = r == WAIT_OBJECT_0 || r == WAIT_ABANDONED;

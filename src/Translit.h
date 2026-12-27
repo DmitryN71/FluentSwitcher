@@ -199,7 +199,7 @@ inline std::wstring Convert(const std::wstring& s, bool ukrainian, Table table =
 // "пригодиця", "меняеця"). Без словаря - первый: ц и е.
 inline std::wstring ToCyrillic(const std::wstring& s, const std::function<bool(const std::wstring&)>& known = nullptr) {
 	static const std::pair<const wchar_t*, const wchar_t*> table[] = {
-		{ L"shch", L"щ" }, { L"zh", L"ж" }, { L"kh", L"х" }, { L"ts", L"ц" }, { L"ch", L"ч" }, { L"sh", L"ш" },
+		{ L"shch", L"щ" }, { L"sch", L"щ" }, { L"zh", L"ж" }, { L"kh", L"х" }, { L"ts", L"ц" }, { L"ch", L"ч" }, { L"sh", L"ш" },
 		{ L"yu", L"ю" }, { L"ya", L"я" }, { L"yo", L"ё" }, { L"ye", L"е" }, { L"ju", L"ю" }, { L"ja", L"я" },
 		{ L"jo", L"ё" },
 		{ L"a", L"а" }, { L"b", L"б" }, { L"v", L"в" }, { L"g", L"г" }, { L"d", L"д" }, { L"e", L"е" }, { L"z", L"з" },
@@ -277,6 +277,7 @@ inline std::wstring ToCyrillic(const std::wstring& s, const std::function<bool(c
 					len = n;
 					piece.main = to;
 					if (wcscmp(from, L"ts") == 0) piece.alt = L"тс";
+					else if (wcscmp(from, L"sch") == 0) piece.alt = L"сч";
 					else if (wcscmp(from, L"e") == 0 && (word.empty() || vowel(prevOut))) piece.alt = L"э";
 					break;
 				}

@@ -570,6 +570,11 @@ inline const char* Skip(const std::wstring& typed, const std::wstring& there, si
 	if (AllUpper(a.core) || AllUpper(t.core)) return "abbreviation";
 	if (!vowel) return "no vowels (an abbreviation)";
 	if (typed.size() >= 3 && typed[0] == typed[1] && typed[1] == typed[2]) return "repeated letters";
+	// Ведущие технические знаки перед словом (CLI-флаги, Unix-пути, хэштеги, упоминания, переменные, Markdown):
+	// /yt, --yt, #yt, @yt, $yt, _yt, **yt**, =yt, +yt, ~yt, \yt.
+	// Не блокируем знаки, которые сами в другой раскладке стали буквами (a.begin < t.begin: ",fps", "'nf", "~`").
+	for (size_t i = 0; i < a.begin && i < typed.size(); i++)
+		if (wcschr(L"/\\-#@$_*=+~", typed[i])) return "technical prefix";
 	// Набранные буквы там стали знаками, какими слова не начинаются и не кончаются ("бувы" - ",eds", "дувх" - "led["):
 	// это не слово другой раскладки. В начале можно кавычку и скобку, в конце - знаки после слова ("Руддщю" - "Hello.").
 	for (size_t i = 0; i < there.size() && i < typed.size(); i++) {
@@ -711,9 +716,12 @@ inline bool TypoThere(const Part& t, const Part& a, bool typedHasSigns, auto&& s
 	for (size_t i = 1; i < a.core.size(); i++)
 		if (TwoCaps::IsUpper(a.core[i])) return false;
 	if ((typedHasSigns || a.begin < t.begin) && spellTyped(t.core) == SpellCheck::Result::Word) return false;
+	const std::wstring al = Lower(a.core);
 	bool close = false;
 	for (const auto& s : suggestThere(a.core)) {
-		if (OneEditApart(a.core, s)) {
+		if (s.empty() || !std::all_of(s.begin(), s.end(), TwoCaps::IsLetter)) continue;
+		const std::wstring sl = Lower(s);
+		if (OneEditApart(al, sl) && FingerSlip(al, sl)) {
 			close = true;
 			break;
 		}
@@ -972,6 +980,9 @@ inline bool CapsNotRussian(const std::wstring& typed, const std::wstring& there,
 // NumLock): словарь знает только части. Две-три части от двух букв, только буквы, каждая - слово (spellThere); новая
 // часть - с заглавной после строчной ("camelCase" - тоже; "HTMLParser" - одна часть, не слово).
 inline bool CamelWords(const std::wstring& core, auto&& spellThere) {
+	// Слитные слова с заглавной внутри (CapsLock, RustDesk, NumLock, camelCase) бывают только в латинице;
+	// в кириллице разбивка ложно хватает латинские имена вроде "EqVert" -> "УйМуке" ("Уй" + "Муке").
+	if (core.empty() || TwoCaps::ScriptOf(core[0]) != TwoCaps::Script::Latin) return false;
 	std::vector<std::wstring> parts;
 	size_t from = 0;
 	for (size_t i = 1; i <= core.size(); i++)
@@ -1031,6 +1042,57 @@ inline const char* DecideWhy(const std::wstring& typed, const std::wstring& ther
 	if (inOther == SpellCheck::Result::Unknown) return "no dictionary of the other layout";
 	if (inOther == SpellCheck::Result::NotWord && !KnownInOtherCase(a.core, suggestThere)) {
 		if (CamelWords(a.core, spellThere)) return nullptr;
+		// Составное слово через дефис ("j,jhjnyj-cfkmljde." -> "оборотно-сальдовую", "торгово-промышленный"):
+		// словарь может не знать составное целиком, но каждая часть от 3 букв - слово языка там (или для не-последней
+		// кириллической части соединительная основа прилагательного на -о/-е: "оборотно-" -> "оборотный"), и ни одна
+		// часть набранного не является словом своего языка.
+		if (SameHyphens(typed, there, a)) {
+			auto validPart = [&](const std::wstring& part, bool isLast) {
+				if (part.size() < 3) return false;
+				if (spellThere(part) == SpellCheck::Result::Word) return true;
+				if (!isLast && part.size() >= 4 && TwoCaps::ScriptOf(part[0]) == TwoCaps::Script::Cyrillic) {
+					const wchar_t last = TwoCaps::ToLower(part.back());
+					if (last == L'о') {
+						const std::wstring stem = part.substr(0, part.size() - 1);
+						if (spellThere(stem + L"ый") == SpellCheck::Result::Word ||
+						    spellThere(stem + L"ой") == SpellCheck::Result::Word ||
+						    spellThere(stem + L"ий") == SpellCheck::Result::Word)
+							return true;
+					}
+					else if (last == L'е') {
+						const std::wstring stem = part.substr(0, part.size() - 1);
+						if (spellThere(stem + L"ий") == SpellCheck::Result::Word)
+							return true;
+					}
+				}
+				return false;
+			};
+			bool ok = true;
+			int parts = 0;
+			for (size_t from = a.begin, i = a.begin; i <= a.end; i++) {
+				if (i < a.end && there[i] != L'-') continue;
+				const std::wstring therePart = there.substr(from, i - from);
+				const std::wstring typedPart = typed.substr(from, i - from);
+				parts++;
+				if (!validPart(therePart, i == a.end)) {
+					ok = false;
+					break;
+				}
+				const Part tp = Letters(typedPart);
+				if (!tp.inner && !tp.core.empty() && tp.begin == 0 && tp.end == typedPart.size() &&
+				    spellTyped(tp.core) == SpellCheck::Result::Word) {
+					ok = false;
+					break;
+				}
+				from = i + 1;
+			}
+			if (ok && parts >= 2) {
+				if (!innerSign && !signFirst && a.end <= t.end &&
+				    LooksLikeTypo(t.core, suggestTyped(t.core), typedLanguage))
+					return "looks like a typo";
+				return nullptr;
+			}
+		}
 		return TypoThere(t, a, innerSign, spellTyped, suggestTyped, suggestThere) ? nullptr : "not a word in the other layout";
 	}
 	if (!innerSign && !signFirst && a.end <= t.end && LooksLikeTypo(t.core, suggestTyped(t.core), typedLanguage))
@@ -1372,9 +1434,11 @@ inline bool KnownShortBeforeHyphen(const std::wstring& typed, const std::wstring
 }
 
 // Частое короткое слово своего языка ("шт", "руб", "ул", "gb"): правило конца слова его не трогает, даже если словарь
-// его не знает, а там - слово ("5 шт" - не "5 in").
-inline bool FrequentAsTyped(const std::wstring& typed, const std::wstring& lang) {
+// его не знает, а там - слово ("5 шт" - не "5 in"). Если начальный знак набранного стал буквой там (",fps" -> "базы",
+// a.begin < t.begin), это не короткое слово исходного языка ("fps").
+inline bool FrequentAsTyped(const std::wstring& typed, const std::wstring& lang, const std::wstring& there = {}) {
 	const Part t = Letters(typed);
+	if (!there.empty() && Letters(there).begin < t.begin) return false;
 	return !t.inner && t.core.size() >= 2 && t.core.size() <= 3 && ShortWords::Frequent(Lower(t.core), lang);
 }
 
@@ -1410,7 +1474,7 @@ inline bool WordBeforeHyphen(const std::wstring& typed, const std::wstring& ther
 		                ShortWords::TrustDictionary(typedLanguage), typedLanguage);
 	if (!why && OwnAbbreviationPart(head, headThere, typedLanguage, thereLanguage))
 		why = "an abbreviation of its own language before a hyphen";
-	if (!why) return !FrequentAsTyped(head, typedLanguage);
+	if (!why) return !FrequentAsTyped(head, typedLanguage, headThere);
 	if (strcmp(why, "not a word in the other layout") == 0 &&
 	    (NotRussian(head, headThere, typedLanguage, thereLanguage, spellTypedEC, suggestTyped) ||
 	     Implausible(head, headThere, typedLanguage, thereLanguage, spellTypedEC, suggestTyped)))
@@ -1596,21 +1660,23 @@ inline Short ShortWord(const std::wstring& typed, const std::wstring& there, con
 // однобуквенное слово, а набранное - нет ("f" - "а"); две-три - если там частое слово или слово словаря, а набранное не
 // частое; знак, который там буква (";t" - "же"), - если там частое слово.
 inline bool Retro(const std::wstring& typed, const std::wstring& there, const std::wstring& typedLang,
-                  const std::wstring& otherLang, auto&& spellTyped) {
+                  const std::wstring& otherLang, auto&& spellTyped, bool allowCaps = false) {
 	const Part t = Letters(typed), a = Letters(there);
 	// Буква в букву: буква, ставшая там знаком ("руб" - "he,"), - не то слово.
 	if (t.inner || a.inner || a.core.empty() || a.core.size() > 3 || t.core.size() > a.core.size()) return false;
+	for (size_t i = 0; i < a.begin && i < typed.size(); i++)
+		if (wcschr(L"/\\-#@$_*=+~", typed[i])) return false;
 	for (wchar_t c : typed)
 		if (iswdigit(c)) return false;
 	// ПРОПИСНЫЕ - аббревиатура, не переводится (KDE перед английским словом переводить пробовали в 1.5.16-test3: от МП, ПВЗ,
-	// ТЗ, МГУ перед Ozon, Claude его не отличить; ревью 25.10.2026). Такое слово программа выучит, если его исправлять.
-	if (t.core.size() > 1 && AllUpper(t.core)) return false;
+	// ТЗ, МГУ перед Ozon, Claude его не отличить; ревью 25.10.2026), кроме набора с CapsLock (allowCaps: "XNJ NS [JXTIM").
+	if (!allowCaps && t.core.size() > 1 && AllUpper(t.core)) return false;
 	const std::wstring tl = Lower(t.core), al = Lower(a.core);
 	if (al.size() == 1 && tl.size() == 1)
 		return ShortWords::OneLetter(al, otherLang) && !ShortWords::OneLetter(tl, typedLang);
 	// Слово, которое знает словарь, которому можно верить ("ща", "шт", "рук"), - своё.
 	if (tl.size() >= 2 && ShortWords::TrustDictionary(typedLang) && !ShortWords::NotWord(tl, typedLang) &&
-	    spellTyped(t.core) == SpellCheck::Result::Word)
+	    spellTyped(allowCaps ? tl : t.core) == SpellCheck::Result::Word)
 		return false;
 	const int typedWeight = tl.size() == 1 ? (ShortWords::OneLetter(tl, typedLang) ? 3 : 0) : ShortWords::Band(tl, typedLang);
 	const int thereWeight = al.size() == 1 ? (ShortWords::OneLetter(al, otherLang) ? 3 : 0) : ShortWords::Band(al, otherLang);
@@ -1645,6 +1711,7 @@ struct RetroWord {
 	bool sameLayout = true;      // набрано в той же раскладке, что и переключаемое слово
 	bool fixedAfter = false;     // ... а это - последнее известное, и перед ним исправленное слово
 	bool sentenceBefore = false; // ... и его знак на конце разрывает связку "plan B" (BreaksDesignation: "InOut, Я думал.")
+	bool capsLock = false;       // и это слово, и переключаемое набраны с CapsLock ("XNJ NS [JXTIM" -> "ЧТО ТЫ ХОЧЕШЬ")
 };
 inline size_t RetroCount(const std::vector<RetroWord>& words, const std::wstring& typedLang, const std::wstring& otherLang,
                          const std::vector<std::wstring>& exceptions, auto&& spellTyped, size_t selfLetters = 4) {
@@ -1663,7 +1730,7 @@ inline size_t RetroCount(const std::vector<RetroWord>& words, const std::wstring
 	};
 	auto candidate = [&](const RetroWord& w) {
 		return w.sameLayout && !Letters(w.typed).core.empty() && !Excepted(w.typed, w.there, exceptions) &&
-			Retro(w.typed, w.there, typedLang, otherLang, spellTyped);
+			Retro(w.typed, w.there, typedLang, otherLang, spellTyped, w.capsLock);
 	};
 	// Одна строчная буква, которая в своём языке словом не бывает, а там - частое слово из одной буквы ("d" - "в", "f" -
 	// "а", "b" - "и"): перед переключаемым словом это оно, и после слова своего языка или исправленного ("GitHub d
@@ -1675,7 +1742,7 @@ inline size_t RetroCount(const std::vector<RetroWord>& words, const std::wstring
 	auto letterThere = [&](const RetroWord& w, bool sentenceStart) {
 		const Part t = Letters(w.typed), a = Letters(w.there);
 		const bool pronounI = a.core == L"I" && ShortWords::Is(otherLang, L"en");
-		return t.core.size() == 1 && a.core.size() == 1 && (sentenceStart || pronounI || !TwoCaps::IsUpper(t.core[0])) &&
+		return t.core.size() == 1 && a.core.size() == 1 && (sentenceStart || pronounI || w.capsLock || !TwoCaps::IsUpper(t.core[0])) &&
 			!ShortWords::OneLetter(Lower(t.core), typedLang) && ShortWords::OneLetter(Lower(a.core), otherLang);
 	};
 	size_t count = 0;

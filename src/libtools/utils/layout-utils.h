@@ -50,10 +50,12 @@ namespace Utils
 
 	inline TStatus GetFocusWindow(HWND& hwndFocused)
 	{
+		static std::atomic<bool> s_inErr{ false };
 		hwndFocused = NULL;
 		GUITHREADINFO gui {};
 		gui.cbSize = sizeof(gui);
-		IFW_LOG(GetGUIThreadInfo(0, &gui));
+		const BOOL okGui = GetGUIThreadInfo(0, &gui);
+		const DWORD guiErr = okGui ? 0 : GetLastError();
 
 		hwndFocused = gui.hwndFocus;
 
@@ -62,7 +64,13 @@ namespace Utils
 
 		if (hwndFocused == NULL)
 		{
-			IFS_RET(SW_ERR_WND_NOT_FOUND, L"Cant found focused window");
+			if (!s_inErr.exchange(true, std::memory_order_relaxed)) {
+				LOG_WARN(L"Cant found focused window (GetGUIThreadInfo err={})", guiErr);
+			}
+			return TStatus::SW_ERR_WND_NOT_FOUND;
+		}
+		if (s_inErr.exchange(false, std::memory_order_relaxed)) {
+			LOG_ANY(L"focused window available again");
 		}
 
 		RETURN_SUCCESS;

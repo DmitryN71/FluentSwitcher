@@ -275,16 +275,34 @@ inline Loaded Load(const std::wstring& folder, bool downloaded, const std::strin
 
 struct Refreshed {
 	bool ok = false;
-	bool changed = false; // другие правила - выставлены
+	bool changed = false; // другие правила - выставлены (или готовы к применению при applyNow == false)
 	std::string version;
 	std::string error;
 	size_t skipped = 0;
+	Rules::Lists lists;   // разобранные списки (при applyNow == false применяются на GUI-потоке через ApplyRefreshed)
 };
 
-// Скачать правила (в своём потоке: до ~10 с на адрес) и, если годны, - в rules-github.json и в работу. Тот же файл - только
-// отметка, что получен (время записи). Свой файл рядом с программой - ничего не качает.
+// Применить результат Refresh на GUI-потоке: ещё раз проверить, что update_rules включено и локальный rules.json не появился.
+inline bool ApplyRefreshed(Refreshed& f, const std::wstring& folder, bool enabled) {
+	if (!f.ok) return false;
+	if (!enabled || Exists(LocalPath(folder))) {
+		f.changed = false;
+		return false;
+	}
+	if (f.changed || Current() != Source::Cache) {
+		Rules::Set(std::move(f.lists));
+		Current() = Source::Cache;
+		f.changed = true;
+		return true;
+	}
+	return false;
+}
+
+// Скачать правила (в своём потоке: до ~10 с на адрес) и, если годны, - в rules-github.json.
+// При applyNow == true выставляет списки сразу (для тестов); в движке (applyNow == false) списки возвращаются в f.lists
+// и применяются на GUI-потоке через ApplyRefreshed (исключает гонку с выключением update_rules или появлением rules.json).
 inline Refreshed Refresh(const std::wstring& folder, const std::string& appVersion,
-                         std::vector<std::wstring> addresses = {}, bool beta = false) {
+                         std::vector<std::wstring> addresses = {}, bool beta = false, bool applyNow = true) {
 	Refreshed f;
 	if (Exists(LocalPath(folder))) {
 		f.error = "rules.json is next to the program";
@@ -311,7 +329,7 @@ inline Refreshed Refresh(const std::wstring& folder, const std::string& appVersi
 	std::string old;
 	const bool same = ReadText(CachePath(folder), old) && old == body;
 	// Через временный файл: прерванная запись не портит прежний.
-	const std::wstring temp = CachePath(folder) + L".tmp";
+	const std::wstring temp = CachePath(folder) + L".tmp." + std::to_wstring(GetCurrentProcessId());
 	{
 		std::ofstream out(temp, std::ios::binary | std::ios::trunc);
 		out << body;
@@ -326,10 +344,17 @@ inline Refreshed Refresh(const std::wstring& folder, const std::string& appVersi
 		return f;
 	}
 	f.ok = true;
-	if (!same || Current() != Source::Cache) {
-		Rules::Set(std::move(r.lists));
-		Current() = Source::Cache;
-		f.changed = true;
+	const bool needApply = !same || Current() != Source::Cache;
+	if (applyNow) {
+		if (needApply) {
+			Rules::Set(std::move(r.lists));
+			Current() = Source::Cache;
+			f.changed = true;
+		}
+	}
+	else {
+		f.changed = needApply;
+		if (needApply) f.lists = std::move(r.lists);
 	}
 	return f;
 }

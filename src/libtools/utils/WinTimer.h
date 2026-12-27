@@ -14,6 +14,7 @@ class WinTimer {
 	inline thread_local static WinTimer* Inst = 0;
 
 	static LRESULT CALLBACK WindowProc2(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+		if (!Inst) return DefWindowProc(hwnd, uMsg, wParam, lParam);
 		switch (uMsg) {
 		case WM_TIMER:
 		{
@@ -45,6 +46,16 @@ public:
 		hwnd = WinUtils::CreateMsgWin(L"SimpleSwitcher_Timer_001", WindowProc2);
 		IFW_LOG(hwnd != 0);
 	}
+	~WinTimer() {
+		if (hwnd) {
+			for (int id = 1; id < lastTimerId; id++) KillTimer(hwnd, id);
+			DestroyWindow(hwnd);
+			hwnd = nullptr;
+		}
+		if (Inst == this) Inst = nullptr;
+	}
+	WinTimer(const WinTimer&) = delete;
+	WinTimer& operator=(const WinTimer&) = delete;
 	void CustomHandler(auto&& func) {
 		customH = FORWARD(func);
 	}

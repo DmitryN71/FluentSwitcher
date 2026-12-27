@@ -363,7 +363,9 @@ namespace cfg_details {
 
 	// Файл не прочитался - остаются прежние настройки целиком: читаем в новый объект, а не поверх рабочего (раньше
 	// ошибка посреди файла оставляла половину новых значений и половину старых, и они применялись; ревью 11.10.2026).
-	inline bool ReloadGuiConfig() {
+	// keepFixCounts - актуальный счёт исправлений из памяти: подставляется ДО FileMissesFields / SaveGuiConfig /
+	// ApplyGuiConfig, чтобы в файл и в g_config не попали устаревшие счётчики с диска.
+	inline bool ReloadGuiConfig(const std::map<std::string, int>* keepFixCounts = nullptr) {
 		const bool first = !g_guiCfg;
 		if (first) {
 			g_guiCfg = MAKE_UNIQUE(g_guiCfg);
@@ -374,6 +376,9 @@ namespace cfg_details {
 			IFS_LOG(errLoadConf);
 			if (first) ApplyGuiConfig(); // при запуске - хоть значения по умолчанию (WinMain скажет "Bad config")
 			return false;
+		}
+		if (keepFixCounts) {
+			fresh.autoswitch_fix = *keepFixCounts;
 		}
 		*conf_gui() = std::move(fresh);
 		if (conf_gui()->config_version != GET_SW_VERSION()) {

@@ -14,16 +14,82 @@
 #include "Update.h"
 
 #include <bcrypt.h>
+#include <sddl.h>
 #include <filesystem>
+#include <functional>
 
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "advapi32.lib")
 
 namespace Update {
 
-inline std::wstring TempFolder() {
+inline std::wstring TempRoot() {
 	wchar_t tmp[MAX_PATH] = {};
 	GetTempPathW(MAX_PATH, tmp);
-	return std::wstring(tmp) + L"FluentSwitcher-update";
+	std::wstring s(tmp);
+	while (!s.empty() && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+	return s;
+}
+
+inline std::wstring TempFolder() {
+	return TempRoot() + L"\\FluentSwitcher-update";
+}
+
+inline bool IsProcessElevated() {
+	HANDLE token = nullptr;
+	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+	TOKEN_ELEVATION elevation{};
+	DWORD size = sizeof(elevation);
+	const bool elevated = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) &&
+		elevation.TokenIsElevated != 0;
+	CloseHandle(token);
+	return elevated;
+}
+
+inline bool IsReparsePoint(const std::wstring& path) {
+	const DWORD attr = GetFileAttributesW(path.c_str());
+	return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+// Создать уникальную временную папку FluentSwitcher-update-<PID>-<tick>.
+// В повышенном процессе - с ACL только SYSTEM и Administrators (наследование отключено).
+// Отказывается, если каталог уже существует или является точкой повторной обработки (junction/symlink).
+inline bool CreateSecureTempFolder(std::wstring& outDir, std::string& error) {
+	const std::wstring root = TempRoot();
+	if (root.empty() || IsReparsePoint(root)) {
+		error = "unsafe temp root";
+		return false;
+	}
+	outDir = root + L"\\FluentSwitcher-update-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+		std::to_wstring(GetTickCount64());
+	if (GetFileAttributesW(outDir.c_str()) != INVALID_FILE_ATTRIBUTES) {
+		error = "temp update folder already exists";
+		return false;
+	}
+	const bool elevated = IsProcessElevated();
+	SECURITY_ATTRIBUTES sa{ sizeof(sa) };
+	PSECURITY_DESCRIPTOR sd = nullptr;
+	if (elevated) {
+		if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+				L"D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)", SDDL_REVISION_1, &sd, nullptr)) {
+			error = "can't build update folder ACL: error " + std::to_string(GetLastError());
+			return false;
+		}
+		sa.lpSecurityDescriptor = sd;
+	}
+	const BOOL created = CreateDirectoryW(outDir.c_str(), sd ? &sa : nullptr);
+	const DWORD createErr = created ? 0 : GetLastError();
+	if (sd) LocalFree(sd);
+	if (!created) {
+		error = "can't create update folder: error " + std::to_string(createErr);
+		return false;
+	}
+	if (IsReparsePoint(outDir)) {
+		RemoveDirectoryW(outDir.c_str());
+		error = "temp update folder is a reparse point";
+		return false;
+	}
+	return true;
 }
 
 // Поставлено установщиком: его unins000.exe рядом (в архиве его нет). Запись в "Приложениях" не годится: у Дмитрия её
@@ -33,11 +99,28 @@ inline bool Installed(const std::wstring& folder) {
 	return std::filesystem::is_regular_file(std::filesystem::path(folder) / L"unins000.exe", ec);
 }
 
-// Только файлы выпусков FluentSwitcher на GitHub. Адрес и сумма - из update.json, а его может переписать любая программа
-// пользователя: движок от администратора скачал бы и запустил чужой файл с его же суммой (ревью 11.10.2026 - тот же
-// класс, что SimpleSwitcher.RunCommand). Сюда GitHub отвечает переадресацией на своё хранилище - её WinINet проходит сам.
+// Только файлы выпусков FluentSwitcher на GitHub: строго <tag>/<filename> без path traversal (WinINet канонизирует /../),
+// запрещены .., \, ?, #, %, @, пробелы и управляющие символы.
 inline bool OurReleaseFile(const std::string& url) {
-	return url.starts_with("https://github.com/DmitryN71/FluentSwitcher/releases/download/");
+	static constexpr std::string_view kPrefix = "https://github.com/DmitryN71/FluentSwitcher/releases/download/";
+	if (!url.starts_with(kPrefix)) return false;
+	const std::string_view tail(url.data() + kPrefix.size(), url.size() - kPrefix.size());
+	const size_t slash = tail.find('/');
+	if (slash == std::string_view::npos || tail.find('/', slash + 1) != std::string_view::npos) return false;
+	const std::string_view tag = tail.substr(0, slash);
+	const std::string_view file = tail.substr(slash + 1);
+	auto validChars = [](std::string_view s) {
+		if (s.empty() || s.find("..") != std::string_view::npos) return false;
+		for (unsigned char c : s) {
+			const bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+				c == '.' || c == '_' || c == '-';
+			if (!ok) return false;
+		}
+		return true;
+	};
+	if (tag.size() < 2 || tag[0] != 'v' || !validChars(tag)) return false;
+	if (!validChars(file) || !file.starts_with("FluentSwitcher-")) return false;
+	return file.ends_with("-setup.exe") || file.ends_with(".zip");
 }
 
 // Скачать url в path, сверяя SHA-256 (строчными). false - error.
@@ -76,21 +159,32 @@ inline bool Download(const std::string& url, const std::wstring& path, const std
 	BCRYPT_HASH_HANDLE hash = nullptr;
 	ok = ok && BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0)) &&
 		BCRYPT_SUCCESS(BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0));
-	FILE* out = nullptr;
-	if (ok && _wfopen_s(&out, path.c_str(), L"wb") != 0) {
-		ok = false;
-		error = "can't write the file";
+	HANDLE out = INVALID_HANDLE_VALUE;
+	if (ok) {
+		out = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (out == INVALID_HANDLE_VALUE) {
+			ok = false;
+			error = "can't write the file: error " + std::to_string(GetLastError());
+		}
 	}
 	size_t total = 0;
 	char buffer[64 * 1024];
 	DWORD got = 0;
-	while (ok && InternetReadFile(file, buffer, sizeof(buffer), &got) && got > 0) {
+	while (ok) {
+		const BOOL readOk = InternetReadFile(file, buffer, sizeof(buffer), &got);
+		if (!readOk) {
+			ok = false;
+			error = "InternetReadFile: error " + std::to_string(GetLastError());
+			break;
+		}
+		if (got == 0) break;
 		total += got;
-		ok = total < (100u << 20) && fwrite(buffer, 1, got, out) == got &&
+		DWORD written = 0;
+		ok = total < (100u << 20) && WriteFile(out, buffer, got, &written, nullptr) && written == got &&
 			BCRYPT_SUCCESS(BCryptHashData(hash, (PUCHAR)buffer, got, 0));
 		if (!ok) error = "the download broke off";
 	}
-	if (out) fclose(out);
+	if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
 	InternetCloseHandle(file);
 	InternetCloseHandle(net);
 	unsigned char digest[32] = {};
@@ -139,73 +233,134 @@ struct Installing {
 };
 
 // Поставить версию из state (state.latest) в folder. В своём потоке: скачивание - секунды и больше.
-inline Installing Install(const State& state, const std::wstring& folder) {
+// beforeReplace вызывается перед заменой файлов в портативном режиме (закрыть окна --settings).
+inline Installing Install(const State& state, const std::wstring& folder, const std::function<void()>& beforeReplace = nullptr) {
 	namespace fs = std::filesystem;
 	Installing r;
-	const std::wstring tmp = TempFolder();
+	std::wstring tmp;
+	if (!CreateSecureTempFolder(tmp, r.error)) return r;
 	std::error_code ec;
-	fs::remove_all(tmp, ec);
-	fs::create_directories(tmp, ec);
+	auto cleanTmpOnError = [&] {
+		if (!IsReparsePoint(tmp)) fs::remove_all(tmp, ec);
+	};
 	if (Installed(folder)) {
-		const std::wstring setup = tmp + L"\\FluentSwitcher-setup.exe";
-		if (!Download(state.setup.url, setup, state.setup.sha256, r.error)) return r;
-		if (!Run(setup, L"\"" + setup + L"\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-", tmp, false)) {
-			r.error = "can't start the installer: error " + std::to_string(GetLastError());
+		// Подпапка FluentSwitcher-update нужна для UpdateByClick в FluentSwitcher.iss (\fluentswitcher-update\fluentswitcher-setup.exe);
+		// родительская папка уникальна и защищена ACL (наследуется внутрь).
+		const std::wstring setupDir = tmp + L"\\FluentSwitcher-update";
+		if (!CreateDirectoryW(setupDir.c_str(), nullptr) || IsReparsePoint(setupDir)) {
+			r.error = "can't create installer folder: error " + std::to_string(GetLastError());
+			cleanTmpOnError();
+			return r;
+		}
+		const std::wstring setup = setupDir + L"\\FluentSwitcher-setup.exe";
+		if (!Download(state.setup.url, setup, state.setup.sha256, r.error)) {
+			cleanTmpOnError();
+			return r;
+		}
+		// Держим read-only хэндл без права записи на время CreateProcessW (закрывает TOCTOU).
+		HANDLE pin = CreateFileW(setup.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+			FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+		if (pin == INVALID_HANDLE_VALUE || IsReparsePoint(setup)) {
+			if (pin != INVALID_HANDLE_VALUE) CloseHandle(pin);
+			r.error = "can't pin the installer file";
+			cleanTmpOnError();
+			return r;
+		}
+		const bool started = Run(setup, L"\"" + setup + L"\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-", setupDir, false);
+		const DWORD startErr = started ? 0 : GetLastError();
+		CloseHandle(pin);
+		if (!started) {
+			r.error = "can't start the installer: error " + std::to_string(startErr);
+			cleanTmpOnError();
 			return r;
 		}
 		r.ok = true;
 		return r;
 	}
 	const std::wstring zip = tmp + L"\\FluentSwitcher.zip", unpacked = tmp + L"\\files";
-	if (!Download(state.zip.url, zip, state.zip.sha256, r.error)) return r;
-	fs::create_directories(unpacked, ec);
+	if (!Download(state.zip.url, zip, state.zip.sha256, r.error)) {
+		cleanTmpOnError();
+		return r;
+	}
+	if (!CreateDirectoryW(unpacked.c_str(), nullptr) || IsReparsePoint(unpacked)) {
+		r.error = "can't create unpack folder: error " + std::to_string(GetLastError());
+		cleanTmpOnError();
+		return r;
+	}
 	wchar_t system[MAX_PATH] = {};
 	GetSystemDirectoryW(system, MAX_PATH);
 	const std::wstring tar = std::wstring(system) + L"\\tar.exe";
 	DWORD code = 1;
 	if (!Run(tar, L"\"" + tar + L"\" -xf \"" + zip + L"\" -C \"" + unpacked + L"\"", tmp, true, &code) || code != 0) {
 		r.error = "can't unpack the archive (tar.exe, code " + std::to_string(code) + ")";
+		cleanTmpOnError();
 		return r;
 	}
 	const fs::path from = fs::path(unpacked) / L"FluentSwitcher", dir = folder;
 	const fs::path exe = dir / L"FluentSwitcher.exe", old = dir / L"FluentSwitcher.exe.old";
 	if (!fs::is_regular_file(from / L"FluentSwitcher.exe", ec)) {
 		r.error = "no FluentSwitcher.exe in the archive";
+		cleanTmpOnError();
 		return r;
 	}
+	if (beforeReplace) beforeReplace();
 	fs::remove(old, ec);
 	if (!MoveFileExW(exe.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING)) {
 		r.error = "can't rename FluentSwitcher.exe: error " + std::to_string(GetLastError());
+		cleanTmpOnError();
 		return r;
 	}
 	auto restore = [&] {
 		fs::remove(exe, ec);
 		MoveFileExW(old.c_str(), exe.c_str(), MOVEFILE_REPLACE_EXISTING);
 	};
-	for (const auto& entry : fs::directory_iterator(from, ec)) {
+	fs::directory_iterator it(from, ec);
+	if (ec) {
+		r.error = "can't list unpacked files: " + ec.message();
+		restore();
+		cleanTmpOnError();
+		return r;
+	}
+	for (const auto& entry : it) {
 		fs::copy(entry.path(), dir / entry.path().filename(),
 			fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
 		if (ec) {
 			r.error = "can't copy " + entry.path().filename().string() + ": " + ec.message();
 			restore();
+			cleanTmpOnError();
 			return r;
 		}
 	}
 	if (!Run(exe.wstring(), L"\"" + exe.wstring() + L"\" --updated", dir.wstring(), false)) {
 		r.error = "can't start the new FluentSwitcher.exe: error " + std::to_string(GetLastError());
 		restore();
+		cleanTmpOnError();
 		return r;
 	}
 	r.ok = r.quit = true;
 	return r;
 }
 
-// Временная папка обновления и FluentSwitcher.exe.old - удалить. При каждом запуске и потом раз в минуту: установщик или
-// прежняя копия могут ещё работать - тогда удалится в следующий раз.
+// Временные папки обновления (FluentSwitcher-update*) и FluentSwitcher.exe.old - удалить. При каждом запуске и потом
+// раз в минуту: установщик или прежняя копия могут ещё работать - тогда занятая папка удалится в следующий раз.
 inline void CleanUp(const std::wstring& folder) {
+	namespace fs = std::filesystem;
 	std::error_code ec;
-	std::filesystem::remove_all(TempFolder(), ec);
-	std::filesystem::remove(std::filesystem::path(folder) / L"FluentSwitcher.exe.old", ec);
+	const std::wstring root = TempRoot();
+	if (!root.empty() && !IsReparsePoint(root)) {
+		WIN32_FIND_DATAW fd{};
+		HANDLE find = FindFirstFileW((root + L"\\FluentSwitcher-update*").c_str(), &fd);
+		if (find != INVALID_HANDLE_VALUE) {
+			do {
+				if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+				const std::wstring path = root + L"\\" + fd.cFileName;
+				if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue; // не удаляем рекурсивно junction/symlink
+				fs::remove_all(path, ec);
+			} while (FindNextFileW(find, &fd));
+			FindClose(find);
+		}
+	}
+	fs::remove(fs::path(folder) / L"FluentSwitcher.exe.old", ec);
 }
 
 }

@@ -49,13 +49,16 @@ public:
 
 class CClipWorker
 {
+	static HWND ClipOwner() {
+		return g_guiHandle.load(std::memory_order_acquire);
+	}
 	bool Open(CAutoClipBoard& clip) {
-		auto res = clip.Open();
+		auto res = clip.Open(ClipOwner());
 		IFS_LOG(res);
 		return res == TStatus::SW_ERR_SUCCESS;
 	}
 	TStatus Open2(CAutoClipBoard& clip) {
-		return clip.Open();
+		return clip.Open(ClipOwner());
 	}
 
 // ----------------- Backup и восстановление
@@ -64,8 +67,9 @@ private:
 	// Форматы и их данные в том порядке, в каком их положила программа-источник: многие программы
 	// при вставке берут первый подходящий, так что порядок тоже надо вернуть.
 	std::vector<std::pair<UINT, std::vector<std::uint8_t>>> m_backup;
-	// Оформление (HTML, RTF) и картинки - в пределах этого объёма; текст и файлы сохраняются всегда.
+	// Оформление (HTML, RTF) и картинки - в пределах этого объёма; текст - до 16 МБ.
 	const size_t MAX_RICH_SIZE = 32 * 1024 * 1024;
+	const size_t MAX_TEXT_BACKUP_SIZE = 16 * 1024 * 1024;
 
 	enum class Keep { No, Always, IfFits };
 	// Что сохранять. Только форматы с данными в памяти (HGLOBAL) и только понятные: текст, оформление,
@@ -110,6 +114,10 @@ public:
 
 			size_t dataSize = GlobalSize(hData);
 			if (dataSize == 0) continue;
+			if (format == CF_UNICODETEXT && dataSize > MAX_TEXT_BACKUP_SIZE) {
+				LOG_ANY(L"backup: skip CF_UNICODETEXT of {} bytes, too big", dataSize);
+				continue;
+			}
 			if (keep == Keep::IfFits) {
 				if (richSize + dataSize > MAX_RICH_SIZE) {
 					LOG_ANY(L"backup: skip format {} of {} bytes, too big", format, dataSize);
@@ -218,7 +226,10 @@ private:
 		IFW_RET(hglbCopy != NULL);
 
 		LPVOID lock = GlobalLock(hglbCopy);
-		IFW_RET(lock != NULL);
+		if (lock == NULL) {
+			GlobalFree(hglbCopy);
+			IFW_RET(FALSE);
+		}
 
 		TCHAR* sTextDst = (TCHAR*)lock;
 		memcpy(sTextDst, data.c_str(), data.length() * sizeof(TCHAR));
@@ -228,9 +239,10 @@ private:
 		GlobalUnlock(hglbCopy);
 		LOG_ANY_4(L"putted text data='{}'", data);
 
-		//m_clipboardOurPut = true;
-		//LOG_ANY(L"put to buf: %s, size: %u", data.c_str(), data.length());
-		IFW_RET(SetClipboardData(CF_UNICODETEXT, hglbCopy) != NULL);
+		if (SetClipboardData(CF_UNICODETEXT, hglbCopy) == NULL) {
+			GlobalFree(hglbCopy);
+			IFW_RET(FALSE);
+		}
 
 		RETURN_SUCCESS;
 	}
@@ -273,8 +285,8 @@ public:
 
         if (data.length() == 0) {
 			LOG_ANY(L"Skip empty buffer");
-        } else if (data.length() > 1000) {
-			LOG_ANY(L"Skip length > 1000");
+        } else if (data.length() > 65536) {
+			LOG_ANY(L"Skip length > 65536");
             data.clear();
         } else {
         }

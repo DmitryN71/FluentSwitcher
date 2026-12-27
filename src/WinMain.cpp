@@ -104,7 +104,7 @@ inline TStatus update_cur_dir() {
 }
 
 
-extern void StartGui();
+extern void StartGui(std::function<void()> onExit = {});
 extern int RunSettingsWindow(HINSTANCE instance); // settings/src/main.cpp
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
 
@@ -203,7 +203,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
 	CoreWorker core;
 
-	StartGui();
+	StartGui([&] { core.Stop(); });
 
 	LOG_ANY("program exit");
 

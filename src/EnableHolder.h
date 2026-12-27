@@ -38,6 +38,16 @@ public:
 		return mtx.is_taked();
 	}
 	bool TryToggle() { return TryEnable(!IsEnabled()); }
+	// Потокобезопасное переключение: включение проверяет allowEnable под мьютексом (например IsAdminOk()).
+	bool TryToggleIfAllowed(bool allowEnable) {
+		std::unique_lock<std::mutex> _lock(mtx2);
+		if (mtx.is_taked()) {
+			mtx.clear();
+			return true;
+		}
+		if (!allowEnable) return false;
+		return mtx.take();
+	}
 	bool TryEnable(bool val = true) {
 		std::unique_lock<std::mutex> _lock(mtx2);
 		if (!val) {

@@ -16,10 +16,12 @@ namespace FieldText {
 // Редакторы на Scintilla (Notepad++) не реализуют UIA TextPattern: читаем байты перед кареткой скалярными
 // сообщениями (без указателей между процессами).
 inline bool BeforeCaretScintilla(HWND hwnd, int count, std::wstring& text, bool& atStart) {
+	const ULONGLONG start = GetTickCount64();
+	constexpr ULONGLONG kBudgetMs = 150;
 	DWORD_PTR pos = 0, anchor = 0, cp = 0;
-	if (!SendMessageTimeoutW(hwnd, 2008 /*SCI_GETCURRENTPOS*/, 0, 0, SMTO_ABORTIFHUNG, 200, &pos) ||
-		!SendMessageTimeoutW(hwnd, 2009 /*SCI_GETANCHOR*/, 0, 0, SMTO_ABORTIFHUNG, 200, &anchor) ||
-		!SendMessageTimeoutW(hwnd, 2137 /*SCI_GETCODEPAGE*/, 0, 0, SMTO_ABORTIFHUNG, 200, &cp))
+	if (!SendMessageTimeoutW(hwnd, 2008 /*SCI_GETCURRENTPOS*/, 0, 0, SMTO_ABORTIFHUNG, 100, &pos) ||
+		!SendMessageTimeoutW(hwnd, 2009 /*SCI_GETANCHOR*/, 0, 0, SMTO_ABORTIFHUNG, 100, &anchor) ||
+		!SendMessageTimeoutW(hwnd, 2137 /*SCI_GETCODEPAGE*/, 0, 0, SMTO_ABORTIFHUNG, 100, &cp))
 		return false;
 	const size_t end = pos < anchor ? (size_t)pos : (size_t)anchor;
 	if (end == 0 || count <= 0) {
@@ -29,8 +31,9 @@ inline bool BeforeCaretScintilla(HWND hwnd, int count, std::wstring& text, bool&
 	}
 	size_t cur = end;
 	for (int steps = 0; cur > 0 && steps < count; steps++) {
+		if (GetTickCount64() - start > kBudgetMs) return false;
 		DWORD_PTR prev = 0;
-		if (!SendMessageTimeoutW(hwnd, 2417 /*SCI_POSITIONBEFORE*/, cur, 0, SMTO_ABORTIFHUNG, 200, &prev) || prev >= cur)
+		if (!SendMessageTimeoutW(hwnd, 2417 /*SCI_POSITIONBEFORE*/, cur, 0, SMTO_ABORTIFHUNG, 100, &prev) || prev >= cur)
 			return false;
 		cur = (size_t)prev;
 	}
@@ -38,8 +41,9 @@ inline bool BeforeCaretScintilla(HWND hwnd, int count, std::wstring& text, bool&
 	std::string bytes;
 	bytes.reserve(end - cur);
 	for (size_t i = cur; i < end; i++) {
+		if (GetTickCount64() - start > kBudgetMs) return false;
 		DWORD_PTR ch = 0;
-		if (!SendMessageTimeoutW(hwnd, 2007 /*SCI_GETCHARAT*/, i, 0, SMTO_ABORTIFHUNG, 200, &ch)) return false;
+		if (!SendMessageTimeoutW(hwnd, 2007 /*SCI_GETCHARAT*/, i, 0, SMTO_ABORTIFHUNG, 100, &ch)) return false;
 		bytes.push_back((char)(ch & 0xFF));
 	}
 	const UINT codePage = cp ? (UINT)cp : CP_ACP;

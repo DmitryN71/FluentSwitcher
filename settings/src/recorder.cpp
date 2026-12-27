@@ -186,7 +186,7 @@ void HotkeyRecorder::Key(unsigned vk, bool down, unsigned long timeMs)
 
 void HotkeyRecorder::Tick(unsigned long timeMs)
 {
-    if (m_done || !m_waiting || timeMs - m_releasedAt < m_doubleMs)
+    if (m_done || !m_waiting || (long)(timeMs - m_releasedAt) < (long)m_doubleMs)
         return;
     const bool onlyMods = std::all_of(m_last.begin(), m_last.end(), [](unsigned k) { return IsModifier(k); });
     Finish(Name(m_last, onlyMods ? " #up" : ""));

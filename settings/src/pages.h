@@ -12,7 +12,9 @@
 #include <wx/timer.h>
 #include <wx/weakref.h>
 
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -28,6 +30,7 @@ public:
     // to open on; -1 - the one it was closed on (RestorePlacement).
     SettingsFrame(const Config& config, const wxString& folder, unsigned long enginePid, const wxString& loadError,
                   int section = -1);
+    ~SettingsFrame() override;
 
 private:
     // Pages and cards.
@@ -95,6 +98,7 @@ private:
     wxString UpdateButtonText() const;
     void CheckUpdateNow(FluentButton* button);
     wxString RulesText() const;
+    void RefreshRulesLabel();
 
     void ShowSection(int section);
     // The search (the field above the sections; 1.5.9): the cards with all the words of the query - in the title, the
@@ -114,8 +118,8 @@ private:
     void OpenFound(int section, wxWindow* card);
     void PaintHighlight(wxPaintEvent& e);
     void EndHighlight();
-    // A note if another action has the hotkey `one` too.
-    wxString SameHotkey(const wxString& one, const char* except) const;
+    // A note if another action, layout or command has the hotkey `one` too.
+    wxString SameHotkey(const wxString& one, const char* except, int exceptLayout = -1, int exceptCommand = -1) const;
     // A single press of keys that some action has "twice" too waits for the second press (the engine's quick_press_ms;
     // init0 on the forum, 22.10.2026: the layout came late, the first letters went in the old one). For the hotkeys
     // `stored`: why they fire later and how to help it, or empty.
@@ -141,8 +145,10 @@ private:
     // or busy otherwise, the new look comes with the next opening.
     bool Apply(bool reopen = true);
     // "Work in programs run as administrator" is on, the engine has no rights: offers to restart it as
-    // administrator (Windows asks once) and does. False: not restarted.
-    bool RestartElevated();
+    // administrator (Windows asks once) and does asynchronously. False: declined or already restarting.
+    bool RestartElevated(bool closeWhenDone);
+    void PollElevateStep();
+    void FinishElevate(bool elevated);
     void Changed();
     void SetStatus(const wxString& text, bool warning);
 
@@ -159,6 +165,8 @@ private:
     ToggleSwitch* m_enabledSwitch = nullptr;
     ToggleSwitch* m_autostartSwitch = nullptr;
     ToggleSwitch* m_loggingSwitch = nullptr;
+    ToggleSwitch* m_autoswitchToggle = nullptr;
+    FluentButton* m_startButton = nullptr;
     FluentButton* m_reportStart = nullptr; // "Начать запись" / "Остановить запись" of the report to the developer
     bool m_reportRecorded = false;         // the engine was recording while this window was open
     wxWindow* m_notRunningCard = nullptr;
@@ -182,6 +190,8 @@ private:
     wxTimer m_highlightTimer;
 
     wxStaticText* m_updateLabel = nullptr; // the description of the "Обновления" card
+    wxStaticText* m_rulesLabel = nullptr;  // the description of the "Обновлять правила переключения" card
+    bool m_checkingUpdate = false;
     struct WordListOnPage
     {
         const char* key;
@@ -196,11 +206,24 @@ private:
 
     wxScrolledWindow* m_commandsPage = nullptr;
     wxBoxSizer* m_commandsColumn = nullptr;
+    bool m_rebuildingCommands = false;
 
     FluentButton* m_apply = nullptr;
     // The grid of colours ("Свой цвет…" of a badge) is open: its keys (ColourGrid::Key), true when taken; nullptr otherwise.
     std::function<bool(int key)> m_gridKey;
     wxTimer m_savedTimer;
+    wxTimer m_startPollTimer;
+    wxTimer m_elevatePollTimer;
+    wxTimer m_rulesRefreshTimer;
+    int m_startPollTicks = 0;
+    int m_elevateStage = 0; // 0: idle, 1: waiting for old engine exit, 2: waiting for new engine window
+    int m_elevateTicks = 0;
+    bool m_elevateResult = false;
+    bool m_elevateCloseWhenDone = false;
+    bool m_elevateWantLogging = false;
+    bool m_elevateWantEnabled = true;
+    HANDLE m_elevateOldProcess = nullptr;
+    std::shared_ptr<std::atomic<bool>> m_alive = std::make_shared<std::atomic<bool>>(true);
     bool m_savedShown = false;
     int m_section = 0;         // shown now
     bool m_restarted = false;  // Apply started the window again (a new language, theme): the new one closes this one

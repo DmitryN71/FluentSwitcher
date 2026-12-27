@@ -148,6 +148,7 @@ public:
 	// Клавиша без символа уходит клавишей.
 	// Что печатает клавиша с её Shift в раскладке lay; пусто - клавиша без символа (Tab, Enter и т. п.).
 	static std::wstring KeyText(const TKeyBaseInfo& key, HKL lay, bool is_now_caps) {
+		if (key.altgr_char) return std::wstring(1, key.altgr_char);
 		UINT vk = key.scan_code.scan ? key.scan_code.to_vk_or_def(lay, key.vk_code) : key.vk_code;
 		UINT sc = key.scan_code.scan ? key.scan_code.scan : MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, lay);
 		BYTE state[256] = {};
@@ -181,13 +182,19 @@ public:
 	// AlexPORTrb, 30.10.2026).
 	static void SleepMs(int ms) {
 		if (ms <= 0) return;
-		static thread_local HANDLE timer = CreateWaitableTimerExW(
-			nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-		if (timer) {
+		struct WaitTimer {
+			HANDLE h = CreateWaitableTimerExW(
+				nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+			~WaitTimer() {
+				if (h) CloseHandle(h);
+			}
+		};
+		static thread_local WaitTimer timer;
+		if (timer.h) {
 			LARGE_INTEGER due{};
 			due.QuadPart = -10000LL * ms;
-			if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
-				WaitForSingleObject(timer, (DWORD)ms + 20);
+			if (SetWaitableTimer(timer.h, &due, 0, nullptr, nullptr, FALSE)) {
+				WaitForSingleObject(timer.h, (DWORD)ms + 20);
 				return;
 			}
 		}
@@ -195,16 +202,20 @@ public:
 	}
 
 	// delay_ms > 0: по одной клавише, с паузой после каждой (см. retype_delay_ms); stop() - бросить (курсор переехал).
+	// per_key_caps = true: брать is_caps каждой клавиши (не один флаг на весь буфер).
 	static void SendKeysAsText(const TKeyRevert& sendData, HKL lay, bool is_now_caps, int delay_ms = 0,
-	                           const std::function<bool()>& stop = nullptr) {
+	                           const std::function<bool()>& stop = nullptr, bool per_key_caps = false) {
 
 		InputSender inputSender;
 
 		LOG_ANY("Send {} keys as text, lay {}, is_now_caps: {}, delay {}", sendData.size(), (void*)lay, is_now_caps, delay_ms);
 
+		// KeyText вызывает ToUnicodeEx с флагом 4 (состояние клавиатуры не меняется), поэтому достаточно сбросить
+		// висящий мертвый знак один раз перед циклом, а не на каждый символ.
+		if (!sendData.empty()) DropDeadKey(lay);
+
 		for (const auto& key : sendData) {
-			DropDeadKey(lay);
-			auto text = KeyText(key, lay, is_now_caps);
+			auto text = KeyText(key, lay, per_key_caps ? key.is_caps : is_now_caps);
 			if (text.empty()) {
 				inputSender.AddPressBase(key);
 			}

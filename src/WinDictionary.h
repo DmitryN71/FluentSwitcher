@@ -20,8 +20,12 @@ enum class Result { Unknown, Word, NotWord };
 // старта системы может ничего не переключаться"). Языка без словаря это стоит одного вопроса Windows раз в 10 с.
 inline constexpr ULONGLONG kRetryMs = 10000;
 
+// Для тестов режима без словарей Windows (tools\test_autoswitch.cmd --no-spellcheck).
+inline bool g_disableForTests = false;
+
 // Словарь языка ("ru-RU", "en-US"), один на язык; нет - пусто.
 inline ISpellChecker* Checker(const std::wstring& language) {
+	if (g_disableForTests) return nullptr;
 	using Microsoft::WRL::ComPtr;
 	static ComPtr<ISpellCheckerFactory> factory;
 	static std::map<std::wstring, ComPtr<ISpellChecker>> checkers;

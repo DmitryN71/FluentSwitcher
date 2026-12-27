@@ -7,6 +7,7 @@
 
 #include <windows.h>
 #include <wininet.h>
+#include <sddl.h>
 
 #include <chrono>
 #include <fstream>
@@ -17,6 +18,7 @@
 #include "OpenAsUser.h"
 
 #pragma comment(lib, "wininet.lib")
+#pragma comment(lib, "advapi32.lib")
 
 namespace Update {
 
@@ -38,8 +40,8 @@ struct Result {
 	std::string error;  // для журнала, когда не ok
 };
 
-// "1.0.10" новее "1.0.9". Бета старше выпуска с тем же номером: "1.5.0" новее "1.5.0-beta1", "1.5.0-beta2" новее
-// "1.5.0-beta1" (иначе "1.5.0-beta1" читалось как 1.5.01 = 1.5.1, и бете не предлагался выпуск 1.5.0).
+// "1.0.10" новее "1.0.9". Стадии суффиксов: test/alpha (1) < beta (2) < rc (3) < выпуск без суффикса (4);
+// внутри одной стадии сравниваются числа ("1.5.0-beta10" новее "1.5.0-beta2", "1.6.0-rc1" новее "1.6.0-beta2").
 inline bool IsNewer(const std::string& latestFull, const std::string& currentFull) {
 	auto number = [](const std::string& v) { return v.substr(0, v.find('-')); };
 	auto suffix = [](const std::string& v) { return v.find('-') == std::string::npos ? std::string() : v.substr(v.find('-') + 1); };
@@ -62,10 +64,33 @@ inline bool IsNewer(const std::string& latestFull, const std::string& currentFul
 		}
 		return 0;
 	};
+	auto lower = [](std::string s) {
+		for (char& c : s) c = (char)tolower((unsigned char)c);
+		return s;
+	};
+	auto stage = [&](const std::string& s) {
+		if (s.empty()) return 4;
+		const std::string l = lower(s);
+		if (l.starts_with("rc")) return 3;
+		if (l.starts_with("beta")) return 2;
+		if (l.starts_with("alpha") || l.starts_with("test")) return 1;
+		return 0;
+	};
 	const int numbers = compare(number(latestFull), number(currentFull));
 	if (numbers != 0) return numbers > 0;
 	const std::string latestSuffix = suffix(latestFull), currentSuffix = suffix(currentFull);
-	if (latestSuffix.empty() != currentSuffix.empty()) return latestSuffix.empty(); // выпуск новее своей беты
+	const int ls = stage(latestSuffix), cs = stage(currentSuffix);
+	if (ls != cs) return ls > cs;
+	if (ls == 0) {
+		const std::string ll = lower(latestSuffix), cl = lower(currentSuffix);
+		auto prefix = [](const std::string& s) {
+			size_t i = 0;
+			while (i < s.size() && !(s[i] >= '0' && s[i] <= '9')) i++;
+			return s.substr(0, i);
+		};
+		const std::string lp = prefix(ll), cp = prefix(cl);
+		if (lp != cp) return lp > cp;
+	}
 	return compare(latestSuffix, currentSuffix) > 0;
 }
 
@@ -99,10 +124,20 @@ inline bool Fetch(const wchar_t* address, const wchar_t* headers, std::string& b
 	HttpQueryInfoW(url, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &size, nullptr);
 	char buffer[8192];
 	DWORD got = 0;
-	while (InternetReadFile(url, buffer, sizeof(buffer), &got) && got > 0 && body.size() < (1u << 20))
+	BOOL readOk = TRUE;
+	while (body.size() < (1u << 20)) {
+		readOk = InternetReadFile(url, buffer, sizeof(buffer), &got);
+		if (!readOk || got == 0) break;
 		body.append(buffer, got);
+	}
+	const DWORD readErr = readOk ? 0 : GetLastError();
 	InternetCloseHandle(url);
 	InternetCloseHandle(net);
+	if (!readOk) {
+		body.clear();
+		error = "InternetReadFile: error " + std::to_string(readErr);
+		return false;
+	}
 	return true;
 }
 
@@ -225,6 +260,31 @@ inline State Load(const std::wstring& folder) {
 }
 
 inline bool Save(const std::wstring& folder, const State& s) {
+	struct UpdateLock {
+		HANDLE h = nullptr;
+		bool held = false;
+		UpdateLock() {
+			SECURITY_ATTRIBUTES sa{ sizeof(sa) };
+			PSECURITY_DESCRIPTOR sd = nullptr;
+			if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+					L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100001;;;AU)", SDDL_REVISION_1, &sd, nullptr)) {
+				sa.lpSecurityDescriptor = sd;
+			}
+			h = CreateMutexW(sd ? &sa : nullptr, FALSE, L"Local\\FluentSwitcher.Update");
+			if (sd) LocalFree(sd);
+			if (!h && GetLastError() == ERROR_ACCESS_DENIED)
+				h = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, L"Local\\FluentSwitcher.Update");
+			if (h) {
+				const DWORD r = WaitForSingleObject(h, 3000);
+				held = r == WAIT_OBJECT_0 || r == WAIT_ABANDONED;
+			}
+		}
+		~UpdateLock() {
+			if (held) ReleaseMutex(h);
+			if (h) CloseHandle(h);
+		}
+	};
+	UpdateLock lock;
 	std::string page;
 	for (wchar_t c : s.page) page += (char)c; // адрес - ASCII
 	nlohmann::json json = {
@@ -240,11 +300,23 @@ inline bool Save(const std::wstring& folder, const State& s) {
 		{ "zip_url", s.zip.url },
 		{ "zip_sha256", s.zip.sha256 },
 	};
-	std::ofstream f(StatePath(folder), std::ios::binary | std::ios::trunc);
-	if (!f)
+	const std::wstring target = StatePath(folder);
+	const std::wstring temp = target + L".tmp." + std::to_wstring(GetCurrentProcessId());
+	{
+		std::ofstream f(temp, std::ios::binary | std::ios::trunc);
+		if (!f) return false;
+		f << json.dump(2);
+		f.flush();
+		if (!f) {
+			DeleteFileW(temp.c_str());
+			return false;
+		}
+	}
+	if (!MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+		DeleteFileW(temp.c_str());
 		return false;
-	f << json.dump(2);
-	return (bool)f;
+	}
+	return true;
 }
 
 // Ответ проверки - в State. Неудачная автоматическая проверка ничего не меняет (повторится позже),

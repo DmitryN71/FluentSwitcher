@@ -93,6 +93,13 @@ class WorkerImplement {
 
         topWndInfo2 = Utils::GetFocusedWndInfo();
 
+        if (topWndInfo2.hwnd_top && KeyHold::IsConsoleWindow(topWndInfo2.hwnd_top)) {
+            const auto& consoleProgs = conf_get_unsafe()->autoswitch_console;
+            if (!consoleProgs.empty() && GetTickCount64() - ConsolePrograms::AsyncCacheTime() >= 2000) {
+                ConsolePrograms::UpdateAsyncCache(topWndInfo2.hwnd_top, consoleProgs);
+            }
+        }
+
         if (topWndInfo2.lay == 0) {
             // оставим прежний
             topWndInfo2.lay = old_lay;
@@ -118,7 +125,7 @@ class WorkerImplement {
     HWND m_ourSwitchRoot = nullptr; // ... и в каком окне (целиком)
 
     // Исправление текста начинается: звук исправления, а смена раскладки из-за него - без звука переключения.
-    static void TextFixed() { PostMessage(g_guiHandle, WM_TextFixed, 0, 0); }
+    static void TextFixed() { PostGuiMessage(WM_TextFixed, 0, 0); }
 
     // Слово кончилось Shift+Enter или Ctrl+Enter (held_end): модификатор ещё нажат. Перед тем как стирать и печатать -
     // отпустить его (Ctrl+Backspace стёр бы слово целиком); снова его нажимает ProcessKeyMsg. Не исправляем - не трогаем.
@@ -400,20 +407,19 @@ class WorkerImplement {
     }
 
     void Fix_AltOrWin(const vector<TKeyCode>& keys) {
-        // если хоткей вида Win + X и мы задисейблили клавишу X для системы, то произойдет появление меню
-        // сделаем хак чтобы этого не было.
-
+        // если хоткей вида Win/Alt + X и мы задисейблили клавишу X для системы, то произойдет появление меню/Пуска:
+        // маскируем нейтральной клавишей vkE8 (не трогая VK_CAPITAL).
         if (keys.size() == 0)
             return;
 
-        if (!std::any_of(keys.begin(), keys.end(), [](auto x) { return x == VK_LMENU || x == VK_LWIN; })) {
+        if (!std::any_of(keys.begin(), keys.end(), [](auto x) {
+                return x == VK_LMENU || x == VK_RMENU || x == VK_LWIN || x == VK_RWIN;
+            })) {
             return;
         }
 
         LOG_ANY(L"FixAltOrWin {}", (int)keys.size());
-        InputSender inputSender;
-        inputSender.Add(VK_CAPITAL, KEY_STATE_UP);
-        inputSender.Send();
+        InputSender::SendVkKey(0xE8);
     }
 
    private:

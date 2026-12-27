@@ -1,7 +1,16 @@
 {
   "schema": 1,
-  "version": "2026.11.04.1",
-  "min_app": "1.6.0-beta1",
+  "version": "2026.12.27.1",
+  "min_app": "1.6.7",
   "lists": {
+    "short_en": {
+      "add": ["ahk", "dbf"]
+    },
+    "zones": {
+      "add": ["ahk", "dbf"]
+    },
+    "except_ru": {
+      "add": ["оле", "саш", "фрг", "щас"]
+    }
   }
 }

@@ -27,6 +27,7 @@ static HKL en, ru;
 static int failed = 0;
 static bool noTypoGuard = false; // --noguard: without the typo check, to see what it gives
 static bool noTypoThere = false; // --notypothere: without switching to a word with a typo (AutoSwitch::TypoThere)
+static bool weightedMode = false; // --weighted: token-weighted benchmark v2 (FP/10k, extended typos, latency)
 static FILE* missLog = nullptr;  // --misslog <file>: every word typed in the wrong layout and left as is, with the reason
 
 static std::wstring Lang(HKL lay) { return lay == en ? L"en-US" : L"ru-RU"; }
@@ -133,6 +134,46 @@ static std::wstring NeighbourTypo(const std::wstring& word, HKL lay, size_t at) 
 		return back.size() == word.size() ? back : std::wstring{};
 	}
 	return {};
+}
+
+// Extended typo generator for benchmark v2 (--weighted): + doubled letter, + left/upper/lower neighbor, + last-letter slip.
+static std::vector<std::wstring> ExtendedTypos(const std::wstring& core, HKL lay) {
+	static const wchar_t* rows[] = { L"qwertyuiop", L"asdfghjkl", L"zxcvbnm" };
+	std::vector<std::wstring> out;
+	std::wstring dropped = core, swapped = core, doubled = core;
+	dropped.erase(dropped.size() / 2, 1);
+	std::swap(swapped[1], swapped[2]);
+	doubled.insert(core.size() / 2, 1, core[core.size() / 2]);
+	out.push_back(dropped);
+	out.push_back(swapped);
+	out.push_back(doubled);
+	out.push_back(NeighbourTypo(core, lay, core.size() / 2));
+	out.push_back(NeighbourTypo(core, lay, 0));
+	out.push_back(NeighbourTypo(core, lay, core.size() - 1));
+	// Left / vertical keyboard neighbor at middle position.
+	std::wstring keys = lay == en ? core : LayoutConvert::Convert(core, lay, en);
+	if (keys.size() == core.size()) {
+		const size_t at = core.size() / 2;
+		const wchar_t c = TwoCaps::ToLower(keys[at]);
+		for (int r = 0; r < 3; r++) {
+			const wchar_t* p = wcschr(rows[r], c);
+			if (!p || !c) continue;
+			const int col = (int)(p - rows[r]);
+			auto tryKey = [&](int nr, int nc) {
+				if (nr < 0 || nr >= 3 || nc < 0 || nc >= (int)wcslen(rows[nr])) return;
+				std::wstring k = keys;
+				const wchar_t n = rows[nr][nc];
+				k[at] = TwoCaps::IsUpper(keys[at]) ? (wchar_t)(UINT_PTR)CharUpperW((LPWSTR)(UINT_PTR)n) : n;
+				const std::wstring back = lay == en ? k : LayoutConvert::Convert(k, en, lay);
+				if (back.size() == core.size() && back != core) out.push_back(back);
+			};
+			tryKey(r, col - 1);
+			tryKey(r - 1, col);
+			tryKey(r + 1, col);
+			break;
+		}
+	}
+	return out;
 }
 
 // ----- Sentences: typed word by word, as the engine decides (AutoSwitchLastWord, AutoSwitchEarly, the short words) -----
@@ -1328,6 +1369,10 @@ int main(int argc, char** argv) {
 	// Whole texts.
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--no-spellcheck") == 0 || strcmp(argv[i], "--unit") == 0) continue;
+		if (strcmp(argv[i], "--weighted") == 0) {
+			weightedMode = true;
+			continue;
+		}
 		if (strcmp(argv[i], "--rules") == 0 && i + 1 < argc) {
 			i++;
 			continue;
@@ -1353,15 +1398,19 @@ int main(int argc, char** argv) {
 			continue;
 		}
 		const std::wstring text = ReadUtf8(argv[i]);
-		std::set<std::wstring> words;
+		std::map<std::wstring, int> wordFreq;
 		std::wstringstream ss(text);
-		for (std::wstring w; ss >> w;) words.insert(w);
+		for (std::wstring w; ss >> w;) wordFreq[w]++;
 		int right = 0, falseSwitch = 0, wrong = 0, caught = 0, typos = 0, typoSwitch = 0, typoWrong = 0, typoCaught = 0;
 		std::vector<std::string> falses, misses, typoFalses, typoMisses;
 		// In the middle of a word, letter by letter: the first verdict that is not "not yet".
 		int earlyFalse = 0, earlyTypo = 0, earlyCaught = 0;
+		long long earlyLetterSum = 0;
 		std::map<size_t, int> earlyAt;
 		std::vector<std::string> earlyFalses, earlyTypoFalses, earlyMisses;
+		std::vector<double> latUs;
+		LARGE_INTEGER qpf{};
+		QueryPerformanceFrequency(&qpf);
 		auto earlyWhen = [](const std::wstring& word, HKL lay, std::wstring* there = nullptr) -> size_t {
 			const HKL other = lay == en ? ru : en;
 			bool earlyDone = false;
@@ -1383,7 +1432,8 @@ int main(int argc, char** argv) {
 			}
 			return 0;
 		};
-		for (const auto& w : words) {
+		for (const auto& [w, freq] : wordFreq) {
+			const int weight = weightedMode ? freq : 1;
 			bool latin = false, cyrillic = false, digit = false;
 			for (wchar_t c : w) {
 				const auto s = TwoCaps::ScriptOf(c);
@@ -1394,42 +1444,55 @@ int main(int argc, char** argv) {
 			if (latin == cyrillic || digit) continue; // no letters, both alphabets, or digits
 			const HKL own = latin ? en : ru, other = latin ? ru : en;
 			if (AutoSwitch::Letters(w).core.size() < 2) continue;
-			right++;
+			right += weight;
 			std::wstring there;
-			if (Switches(w, own, 2, {}, &there)) {
-				falseSwitch++;
+			LARGE_INTEGER t0{}, t1{};
+			if (weightedMode) QueryPerformanceCounter(&t0);
+			const bool swRight = Switches(w, own, 2, {}, &there);
+			if (weightedMode) {
+				QueryPerformanceCounter(&t1);
+				latUs.push_back(1e6 * (double)(t1.QuadPart - t0.QuadPart) / (double)qpf.QuadPart);
+			}
+			if (swRight) {
+				falseSwitch += weight;
 				falses.push_back(U8(w) + " -> " + U8(there));
 			}
 			if (const size_t k = earlyWhen(w, own, &there)) {
-				earlyFalse++;
+				earlyFalse += weight;
 				earlyFalses.push_back(U8(w.substr(0, k)) + " -> " + U8(there) + " (" + U8(w) + ")");
 			}
 			// A typo in the word (a letter left out in the middle, two letters swapped, the next key in the middle or at the
-			// start): it must stay as it is; and typed in the wrong layout, it should switch (AutoSwitch::TypoThere).
+			// start; in --weighted mode also doubled letter, left/vertical neighbors, and last-letter slip).
 			const auto core = AutoSwitch::Letters(w);
 			if (!core.inner && core.core.size() >= 4) {
-				std::wstring dropped = core.core, swapped = core.core;
-				dropped.erase(dropped.size() / 2, 1);
-				std::swap(swapped[1], swapped[2]);
-				for (const auto& typo : { dropped, swapped, NeighbourTypo(core.core, own, core.core.size() / 2),
-				                          NeighbourTypo(core.core, own, 0) }) {
+				std::vector<std::wstring> typoList;
+				if (weightedMode) {
+					typoList = ExtendedTypos(core.core, own);
+				} else {
+					std::wstring dropped = core.core, swapped = core.core;
+					dropped.erase(dropped.size() / 2, 1);
+					std::swap(swapped[1], swapped[2]);
+					typoList = { dropped, swapped, NeighbourTypo(core.core, own, core.core.size() / 2),
+					             NeighbourTypo(core.core, own, 0) };
+				}
+				for (const auto& typo : typoList) {
 					if (typo.empty() || typo == core.core) continue;
 					if (WordStart::CheckWord(typo, Lang(own)) == SpellCheck::Result::Word) continue; // another word
-					typos++;
+					typos += weight;
 					const std::wstring typoMistyped = LayoutConvert::Convert(typo, own, other);
 					if (LayoutConvert::Convert(typoMistyped, other, own) == typo) {
-						typoWrong++;
+						typoWrong += weight;
 						const char* why = "";
-						if (Switches(typoMistyped, other, 2, {}, nullptr, &why)) typoCaught++;
+						if (Switches(typoMistyped, other, 2, {}, nullptr, &why)) typoCaught += weight;
 						else if (typoMisses.size() < 400) typoMisses.push_back(U8(typoMistyped) + " (" + U8(typo) + "): " + why);
 					}
 					std::wstring there;
 					if (Switches(typo, own, 2, {}, &there)) {
-						typoSwitch++;
+						typoSwitch += weight;
 						if (typoFalses.size() < 40) typoFalses.push_back(U8(typo) + " (" + U8(w) + ") -> " + U8(there));
 					}
 					if (const size_t k = earlyWhen(typo, own, &there)) {
-						earlyTypo++;
+						earlyTypo += weight;
 						if (earlyTypoFalses.size() < 40)
 							earlyTypoFalses.push_back(U8(typo.substr(0, k)) + " (" + U8(w) + ") -> " + U8(there));
 					}
@@ -1438,22 +1501,36 @@ int main(int argc, char** argv) {
 			// The same keys in the wrong layout: does it come back?
 			const std::wstring mistyped = LayoutConvert::Convert(w, own, other);
 			if (LayoutConvert::Convert(mistyped, other, own) != w) continue; // not the same keys both ways
-			wrong++;
+			wrong += weight;
 			const char* why = "";
-			if (Switches(mistyped, other, 2, {}, nullptr, &why)) caught++;
+			if (Switches(mistyped, other, 2, {}, nullptr, &why)) caught += weight;
 			else {
 				if (misses.size() < 400) misses.push_back(U8(mistyped) + " (" + U8(w) + "): " + why);
 				if (missLog) fprintf(missLog, "%s\t%s\t%s\t%s\n", argv[i], U8(mistyped).c_str(), U8(w).c_str(), why);
 			}
 			if (const size_t k = earlyWhen(mistyped, other)) {
-				earlyCaught++;
-				earlyAt[k]++;
+				earlyCaught += weight;
+				earlyLetterSum += (long long)k * weight;
+				earlyAt[k] += weight;
 			}
 			else if (earlyMisses.size() < 400 && AutoSwitch::Letters(w).core.size() >= 3)
 				earlyMisses.push_back(U8(mistyped) + " (" + U8(w) + ")");
 		}
-		printf("\n--- %s: %d words ---\n", argv[i], (int)words.size());
+		printf("\n--- %s: %d unique%s ---\n", argv[i], (int)wordFreq.size(), weightedMode ? " (token-weighted)" : "");
 		printf("typed right:  %d, switched by mistake %d (%.2f %%)\n", right, falseSwitch, right ? 100.0 * falseSwitch / right : 0.0);
+		if (weightedMode) {
+			const double fp10k = right ? 10000.0 * falseSwitch / right : 0.0;
+			const double typoFp10k = typos ? 10000.0 * typoSwitch / typos : 0.0;
+			const double earlyMean = earlyCaught ? (double)earlyLetterSum / earlyCaught : 0.0;
+			double p50 = 0.0, p99 = 0.0;
+			if (!latUs.empty()) {
+				std::sort(latUs.begin(), latUs.end());
+				p50 = latUs[latUs.size() / 2];
+				p99 = latUs[(size_t)(latUs.size() * 0.99)];
+			}
+			printf("v2 metrics:   FP/10k=%.1f, TypoFP/10k=%.1f, Recall=%.1f %%, EarlyMean=%.2f, Latency p50=%.1f us / p99=%.1f us\n",
+			       fp10k, typoFp10k, wrong ? 100.0 * caught / wrong : 0.0, earlyMean, p50, p99);
+		}
 		for (const auto& f : falses) printf("   false: %s\n", f.c_str());
 		printf("typos:        %d, switched by mistake %d (%.2f %%)\n", typos, typoSwitch, typos ? 100.0 * typoSwitch / typos : 0.0);
 		for (const auto& f : typoFalses) printf("   typo: %s\n", f.c_str());

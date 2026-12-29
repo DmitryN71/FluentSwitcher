@@ -28,6 +28,10 @@ jobs:
         shell: cmd
         run: build\x64-release\check_rules.exe src\data rules\rules.json rules\rules-beta.json
 
+      - name: Unit tests
+        shell: cmd
+        run: ctest --test-dir build\x64-release --output-on-failure
+
       - name: Zip and installer
         shell: pwsh
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\make_release.ps1 -NoBuild

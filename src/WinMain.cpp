@@ -1,4 +1,5 @@
 ﻿
+#include "precompl.h"
 #include "TrayIcon.h"
 #include "SwAutostart.h"
 #include "SettingsIpc.h"

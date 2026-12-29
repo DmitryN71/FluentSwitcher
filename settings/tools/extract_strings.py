@@ -16,14 +16,16 @@ LIT = re.compile(r'"((?:[^"\\]|\\.)*)"')
 
 def texts():
     found = []
-    for name in sorted(os.listdir(SRC)):
-        if not name.endswith(".cpp") or name in ("i18n.cpp", "i18n_uk.cpp"):
-            continue
-        code = open(os.path.join(SRC, name), encoding="utf-8").read()
-        for m in CALL.finditer(code):
-            s = "".join(LIT.findall(m.group(1)))
-            if re.search("[А-Яа-яЁё]", s) and s not in found:
-                found.append(s)
+    for root, dirs, files in os.walk(SRC):
+        dirs.sort()
+        for name in sorted(files):
+            if not name.endswith(".cpp") or name in ("i18n.cpp", "i18n_uk.cpp"):
+                continue
+            code = open(os.path.join(root, name), encoding="utf-8").read()
+            for m in CALL.finditer(code):
+                s = "".join(LIT.findall(m.group(1)))
+                if re.search("[А-Яа-яЁё]", s) and s not in found:
+                    found.append(s)
     return found
 
 

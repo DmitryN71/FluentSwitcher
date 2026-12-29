@@ -215,6 +215,8 @@ int main(int argc, char** argv) {
 		return Probe((HWND)(ULONG_PTR)std::strtoull(argv[2], nullptr, 0));
 	}
 	if (argc > 2 && std::string(argv[1]) == "--serve") return Serve(std::atoi(argv[2]));
+	for (int i = 1; i < argc; ++i)
+		if (std::string(argv[i]) == "--no-spellcheck") SpellCheck::g_disableForTests = true;
 	CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 	cfg_details::g_config = std::make_shared<ProgramConfig>();
 	cfg_details::g_config.load()->caret_flag = 0; // no hooks: nothing reacts to the real foreground window
@@ -640,6 +642,12 @@ int main(int argc, char** argv) {
 				want < 0 ? std::string("left") : std::format("fixed, keeping {}", want)), AutoSwitch::NumberFix(typed, there) == want);
 	}
 
+	const bool hasRuDict = SpellCheck::Checker(L"ru-RU") != nullptr;
+	const bool hasEnDict = SpellCheck::Checker(L"en-US") != nullptr;
+	if (!hasRuDict || !hasEnDict)
+		std::printf("note: Windows spellcheck missing (ru-RU=%d, en-US=%d); skipping OS-dictionary checks for missing packs\n",
+			hasRuDict, hasEnDict);
+
 	// An address typed in the wrong layout (Maz, 14.10.2026: "еюьу" - t.me): a site or mail with a known zone, typed in
 	// Cyrillic; a sign after it - no (the Russian comma would become "?"). "июля" is "b.kz" there - the engine keeps it by the
 	// dictionary.
@@ -652,8 +660,10 @@ int main(int argc, char** argv) {
 				{ L"пюкг", L"g.ru", true }, { L"-юкг", L"-.ru", false } })
 			Check(std::format("address: {} -> {}: {}", StrUtils::Convert(std::wstring(typed)), StrUtils::Convert(std::wstring(there)),
 				want ? "an address" : "not"), AutoSwitch::Address(typed, there) == want);
-		Check("address: \"июля\" is a Russian word - kept", SpellCheck::CheckAnyCase(L"июля", L"ru-RU") == SpellCheck::Result::Word);
-		Check("address: \"еюьу\" is not", SpellCheck::CheckAnyCase(L"еюьу", L"ru-RU") != SpellCheck::Result::Word);
+		if (hasRuDict) {
+			Check("address: \"июля\" is a Russian word - kept", SpellCheck::CheckAnyCase(L"июля", L"ru-RU") == SpellCheck::Result::Word);
+			Check("address: \"еюьу\" is not", SpellCheck::CheckAnyCase(L"еюьу", L"ru-RU") != SpellCheck::Result::Word);
+		}
 	}
 	// A proper noun typed in lower case (Dmitry, 14.10.2026: "огдн" did not become july, "Огдн" became July): the dictionary
 	// knows it with a capital only - a word all the same.
@@ -662,9 +672,11 @@ int main(int argc, char** argv) {
 		for (auto [word, lang, want] : { std::tuple<const wchar_t*, const wchar_t*, bool>{ L"july", L"en-US", true },
 				{ L"monday", L"en-US", true }, { L"english", L"en-US", true }, { L"pu", L"en-US", false },
 				{ L"oder", L"en-US", false }, { L"ghbdtn", L"en-US", false }, { L"огдн", L"ru-RU", false },
-				{ L"jULY", L"en-US", false } })
+				{ L"jULY", L"en-US", false } }) {
+			if ((std::wstring(lang) == L"ru-RU" && !hasRuDict) || (std::wstring(lang) == L"en-US" && !hasEnDict)) continue;
 			Check(std::format("dictionary: {} in {}: {}", StrUtils::Convert(std::wstring(word)), StrUtils::Convert(std::wstring(lang)),
 				want ? "a word" : "not"), (SpellCheck::CheckAnyCase(word, lang) == SpellCheck::Result::Word) == want);
+		}
 	}
 
 	// Words with hyphens in "Always switch" (Dmitry and Maz on the forum, 10.10.2026): a part of one letter too, the
@@ -684,14 +696,18 @@ int main(int argc, char** argv) {
 			AutoSwitch::Letters(L"ё-Муки")));
 		// Learning by hand: capitals are no word for the dictionary only as typed.
 		using SpellCheck::Result;
-		Check("Learning: \"DC{D-DLY{-DDW\" is no English word",
-			SpellCheck::CheckAnyCaseEvenCaps(L"DC{D-DLY{-DDW", L"en-US") == Result::NotWord);
-		Check("Learning: \"GHBDTN\" is no English word", SpellCheck::CheckAnyCaseEvenCaps(L"GHBDTN", L"en-US") == Result::NotWord);
-		Check("Learning: \"HELLO\" is", SpellCheck::CheckAnyCaseEvenCaps(L"HELLO", L"en-US") == Result::Word);
-		Check("Learning: \"MOSCOW\" is (Moscow)", SpellCheck::CheckAnyCaseEvenCaps(L"MOSCOW", L"en-US") == Result::Word);
-		Check("Learning: \"у-Куышвутсн\" is no Russian word",
-			SpellCheck::CheckAnyCaseEvenCaps(L"у-Куышвутсн", L"ru-RU") == Result::NotWord);
-		Check("Learning: \"Привет\" is", SpellCheck::CheckAnyCaseEvenCaps(L"Привет", L"ru-RU") == Result::Word);
+		if (hasEnDict) {
+			Check("Learning: \"DC{D-DLY{-DDW\" is no English word",
+				SpellCheck::CheckAnyCaseEvenCaps(L"DC{D-DLY{-DDW", L"en-US") == Result::NotWord);
+			Check("Learning: \"GHBDTN\" is no English word", SpellCheck::CheckAnyCaseEvenCaps(L"GHBDTN", L"en-US") == Result::NotWord);
+			Check("Learning: \"HELLO\" is", SpellCheck::CheckAnyCaseEvenCaps(L"HELLO", L"en-US") == Result::Word);
+			Check("Learning: \"MOSCOW\" is (Moscow)", SpellCheck::CheckAnyCaseEvenCaps(L"MOSCOW", L"en-US") == Result::Word);
+		}
+		if (hasRuDict) {
+			Check("Learning: \"у-Куышвутсн\" is no Russian word",
+				SpellCheck::CheckAnyCaseEvenCaps(L"у-Куышвутсн", L"ru-RU") == Result::NotWord);
+			Check("Learning: \"Привет\" is", SpellCheck::CheckAnyCaseEvenCaps(L"Привет", L"ru-RU") == Result::Word);
+		}
 	}
 
 	// 1.5.6: a hyphen word with a part of one letter (forum, WinnyS: "у-ьфшд" - e-mail) and a word in CAPITALS from five
@@ -735,14 +751,16 @@ int main(int argc, char** argv) {
 			{ L"ТАСС", L"NFCC", L"ru-RU", L"en-US", false },
 			{ L"ЛЕТО", L"KTNJ", L"ru-RU", L"en-US", false },
 		};
-		for (const auto& c : cases) {
-			const std::string why = decide(c.typed, c.there, c.lang, c.other);
-			const bool switched = why == "switched";
-			char typed[64] = {}, there[64] = {};
-			WideCharToMultiByte(CP_UTF8, 0, c.typed, -1, typed, sizeof(typed), nullptr, nullptr);
-			WideCharToMultiByte(CP_UTF8, 0, c.there, -1, there, sizeof(there), nullptr, nullptr);
-			Check(std::format("1.5.6: {} -> {}: {} ({})", typed, there, c.switched ? "switched" : "left", why).c_str(),
-				switched == c.switched);
+		if (hasRuDict && hasEnDict) {
+			for (const auto& c : cases) {
+				const std::string why = decide(c.typed, c.there, c.lang, c.other);
+				const bool switched = why == "switched";
+				char typed[64] = {}, there[64] = {};
+				WideCharToMultiByte(CP_UTF8, 0, c.typed, -1, typed, sizeof(typed), nullptr, nullptr);
+				WideCharToMultiByte(CP_UTF8, 0, c.there, -1, there, sizeof(there), nullptr, nullptr);
+				Check(std::format("1.5.6: {} -> {}: {} ({})", typed, there, c.switched ? "switched" : "left", why).c_str(),
+					switched == c.switched);
+			}
 		}
 		Check("Titled: \"ВОЗМЕЗДИЯ,\" -> \"Возмездия,\"", AutoSwitch::Titled(L"ВОЗМЕЗДИЯ,") == L"Возмездия,");
 		Check("Titled: \"«DJPV»\" -> \"«Djpv»\"", AutoSwitch::Titled(L"«DJPV»") == L"«Djpv»");
@@ -961,9 +979,11 @@ int main(int argc, char** argv) {
 			{ L"aeroport", L"аэропорт" },
 			{ L"PRIGODITSYA", L"ПРИГОДИТСЯ" },
 		};
-		for (const auto& c : dictionary) {
-			const std::wstring got = Translit::ToCyrillic(c.text, known);
-			Check(std::format("translit back, dictionary: {} -> {}", utf8(c.text), utf8(got)).c_str(), got == c.latin, utf8(c.latin));
+		if (hasRuDict) {
+			for (const auto& c : dictionary) {
+				const std::wstring got = Translit::ToCyrillic(c.text, known);
+				Check(std::format("translit back, dictionary: {} -> {}", utf8(c.text), utf8(got)).c_str(), got == c.latin, utf8(c.latin));
+			}
 		}
 		Check("translit: Ukrainian found by its letters and by an apostrophe in a word",
 			Translit::UkrainianText(L"Київ") && Translit::UkrainianText(L"м'ясо") && !Translit::UkrainianText(L"Привет") &&

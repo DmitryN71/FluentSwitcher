@@ -5,6 +5,7 @@
 #include <shellapi.h>
 
 #include "../../src/FinalPath.h"
+#include "../../src/shared/PathNorm.h"
 
 namespace
 {
@@ -23,17 +24,7 @@ bool Command(HWND engine, const wchar_t* name, WPARAM wParam = 0)
     return Send(engine, name, wParam, &answered) == 1 && answered;
 }
 
-std::wstring ProcessPath(DWORD pid)
-{
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!process)
-        return {};
-    wchar_t path[MAX_PATH * 2] = {};
-    DWORD size = (DWORD)(sizeof(path) / sizeof(path[0]));
-    const bool ok = QueryFullProcessImageNameW(process, 0, path, &size) != FALSE;
-    CloseHandle(process);
-    return ok ? std::wstring(path, size) : std::wstring();
-}
+using SharedPath::ProcessPath;
 }
 
 namespace Engine

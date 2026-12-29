@@ -1,5 +1,8 @@
 ﻿#pragma once
 
+#include "globals.h"
+#include "CMainWorker.h"
+#include "WorkerImplement.h"
 #include "utils/WinTray.h"
 #include "IconManager.h"
 

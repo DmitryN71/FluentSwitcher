@@ -10,6 +10,8 @@
 // Только поток интерфейса движка (gui2/main.cpp).
 #pragma once
 
+#include "globals.h"
+#include "IconManager.h"
 #include "MouseCursor.h"
 #include "RemoteDesktop.h"
 

@@ -1,5 +1,8 @@
 ﻿#pragma once
 
+#include "KeysStruct.h"
+#include "Settings.h"
+
 // Класс текущих набранных символов, разбивает буквы на слова.
 
 class CycleRevertList {

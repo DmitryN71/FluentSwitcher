@@ -1,5 +1,9 @@
 ﻿#pragma once
 
+#include "KeysStruct.h"
+#include "Settings.h"
+#include "globals.h"
+
 struct Message_KeyType {
 	TKeyCode   vkCode = 0;
 	TScanCode_Ext scan_ext;

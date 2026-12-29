@@ -1,20 +1,12 @@
 #pragma once
 
 #include "FinalPath.h"
+#include "shared/PathNorm.h"
 
 // Окна настроек этого же exe (FluentSwitcher.exe --settings - свой процесс): их ищут --quit (WinMain.cpp) и "Выход" в
 // трее (TrayIcon.h).
 namespace SettingsWindows {
-// Полный путь exe процесса pid (пусто - не узнать).
-inline std::wstring ProcessPath(DWORD pid) {
-	HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-	if (!process) return {};
-	wchar_t path[MAX_PATH * 2] = {};
-	DWORD size = (DWORD)std::size(path);
-	bool ok = QueryFullProcessImageNameW(process, 0, path, &size) != FALSE;
-	CloseHandle(process);
-	return ok ? std::wstring(path, size) : std::wstring();
-}
+using SharedPath::ProcessPath;
 
 // Открытые окна настроек этого же exe (заголовок "FluentSwitcher") - закрыть (WM_CLOSE: окно запоминает место,
 // несохранённое не пишет). pids - их процессы, чтобы дождаться. Выход из трея оставлял окно настроек открытым без

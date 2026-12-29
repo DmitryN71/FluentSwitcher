@@ -2,6 +2,7 @@
 
 #include <thread>
 #include "CMainWorker.h"
+#include "Hooker.h"
 
 class CoreWorker {
 

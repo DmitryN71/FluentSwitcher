@@ -4,6 +4,8 @@
 // the screen, but fully transparent and below all the others; the flag itself is placed off every monitor.
 // Built and run by tools\test_caret.cmd against the engine's headers and object files.
 #include "precompl.h"
+#include "globals.h"
+#include "KeyHold.h"
 #define private public
 #include "CaretFlag.h"
 #undef private

@@ -4,6 +4,7 @@
 // after the first automatic switch the keyboard let one key through every 3 seconds.
 // Built and run by tools\test_hold.cmd against the engine's own headers and object files.
 #include "precompl.h"
+#include "KeyHold.h"
 #include <cstdio>
 
 namespace {

@@ -40,6 +40,7 @@
 // конца слова буквы идут без задержки.
 #pragma once
 
+#include "globals.h"
 #include "ConsolePrograms.h"
 #include "RemoteDesktop.h"
 

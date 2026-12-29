@@ -1,6 +1,9 @@
 // Главный поток движка: служебное окно (таймеры, команды окна настроек - SettingsIpc.h), значок у часов,
 // флажок у текстового курсора и проверка обновлений (Update.h). Окно настроек - этот же exe с --settings, своим процессом (settings/).
 
+#include "globals.h"
+#include "KeyHold.h"
+#include "TwoCaps.h"
 #include "TrayIcon.h"
 #include "CaretFlag.h"
 #include "MouseFlag.h"

@@ -1,5 +1,7 @@
 ﻿
 #include "precompl.h"
+#include "globals.h"
+#include "HookerThread.h"
 #include "TrayIcon.h"
 #include "SwAutostart.h"
 #include "SettingsIpc.h"

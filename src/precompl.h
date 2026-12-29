@@ -72,32 +72,10 @@
 #include "utils/rand.h"
 
 
-// base
+// base (stable headers only - volatile project headers are included explicitly where used)
 #include "ver.h"
 #include "consts.h"
 #include "Localizator.h"
-#include "Settings.h"
-
-
-// core-worker-utils
-//#include "InjectSkipper.h"
-#include "KeysStruct.h"
-#include "InputSender.h"
-#include "KeysCurState.h"
-#include "CycleRevertList.h"
-#include "AnalyzeTyped.h"
-
-// core-worker
-#include "globals.h"
-#include "KeyHold.h"
-#include "TwoCaps.h"
-#include "WinDictionary.h"
-#include "IconManager.h"
-#include "CClipWorker.h"
-#include "CMainWorker.h"
-#include "WorkerImplement.h"
-#include "Hooker.h"
-#include "HookerThread.h"
 
 
 

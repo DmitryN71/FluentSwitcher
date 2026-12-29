@@ -1,6 +1,8 @@
 // Checks how CycleRevertList splits typed keys into words, without a keyboard.
 // Built and run by tools\test_words.cmd against the engine's own headers and object files.
 #include "precompl.h"
+#include "InputSender.h"
+#include "CycleRevertList.h"
 #include "LayoutConvert.h"
 #include "AnalyzeTyped.h"
 #include "Translit.h"

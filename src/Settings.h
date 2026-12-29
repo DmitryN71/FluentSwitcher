@@ -4,6 +4,8 @@
 #include "ConfigData_hk.h"
 #include "RemoteDesktop.h"
 #include "CanElevate.h"
+#include "shared/ConfigKeys.h"
+#include "shared/PathNorm.h"
 
 class ProgramConfig {
 	struct CHotKeySet {
@@ -223,7 +225,7 @@ public:
 	// Переключать всегда (в нужном виде): слова, которые словарь не знает или знает в другом языке ("еру" - the), и
 	// одиночные буквы ("ф" - a). Слово попадает сюда и само: исправленное вручную ("Исправить последнее слово") в
 	// третий раз - счёт в autoswitch_fix (в нужном виде, строчными).
-	std::vector<std::string> autoswitch_force = { "the", "a" };
+	std::vector<std::string> autoswitch_force = ConfigKeys::DefaultAutoswitchForce();
 	std::map<std::string, int> autoswitch_fix;
 	// Слова, которые приложение добавило в списки само (третья отмена, третье исправление вручную): по спискам -
 	// "autoswitch_exceptions", "autoswitch_force", "two_caps_exceptions". Окно настроек отмечает их "выучено".

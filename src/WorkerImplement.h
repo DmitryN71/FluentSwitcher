@@ -1,5 +1,15 @@
 #pragma once
 
+#include "globals.h"
+#include "KeyHold.h"
+#include "TwoCaps.h"
+#include "WinDictionary.h"
+#include "InputSender.h"
+#include "CycleRevertList.h"
+#include "AnalyzeTyped.h"
+#include "CClipWorker.h"
+#include "CMainWorker.h"
+
 class WorkerImplement {
     enum {
         SW_CLIENT_PUTTEXT = 1 << 0,

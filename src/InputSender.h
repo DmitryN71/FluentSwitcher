@@ -1,5 +1,7 @@
 ﻿#pragma once
 
+#include "KeysStruct.h"
+
 struct InputSender
 {
 private:

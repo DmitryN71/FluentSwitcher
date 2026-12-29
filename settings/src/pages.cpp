@@ -24,7 +24,7 @@
 #include "../../src/RulesFile.h"
 #include "../../src/CanElevate.h"
 #include "../../src/ConfigLock.h"
-#include "../../src/AutoSwitch.h" // one word - one list: the engine's rule (Covers)
+#include "../../src/shared/WordNormalize.h" // one word - one list: the engine's rule (Covers)
 #include "../../src/libtools/utils/LetterIcons.h" // the badge with the letters, as the engine draws it (BadgeColor.h)
 #include <wx/display.h>
 #include <shlwapi.h>         // SHLoadIndirectString: the names of keyboards

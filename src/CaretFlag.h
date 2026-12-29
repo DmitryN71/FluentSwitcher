@@ -40,6 +40,8 @@
 #pragma comment(lib, "oleacc.lib")
 #pragma comment(lib, "Shcore.lib")
 
+#include "globals.h"
+#include "IconManager.h"
 #include "CaretFlagPoke.h"
 
 // Положение каретки из MSAA и UI Automation, в своём потоке. Поток не ждём при выходе: он может висеть

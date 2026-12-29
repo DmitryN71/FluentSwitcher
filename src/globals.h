@@ -1,5 +1,6 @@
 ﻿#pragma once
 
+#include "Settings.h"
 #include "EnableHolder.h"
 #include "utils/accessibil.h"
 

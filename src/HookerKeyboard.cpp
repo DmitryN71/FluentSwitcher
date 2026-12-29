@@ -1,4 +1,7 @@
 
+#include "Hooker.h"
+#include "WorkerImplement.h"
+#include "InputSender.h"
 #include "AutoSwitch.h"
 
 LRESULT CALLBACK Hooker::HookerKeyboard::LowLevelKeyboardProc(

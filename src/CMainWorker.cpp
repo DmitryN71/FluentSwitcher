@@ -1,5 +1,8 @@
 ﻿
 
+#include "CMainWorker.h"
+#include "WorkerImplement.h"
+
 CMainWorker::CMainWorker() = default;
 
 CMainWorker::~CMainWorker() {

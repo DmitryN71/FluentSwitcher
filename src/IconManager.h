@@ -1,4 +1,5 @@
 ﻿#pragma once
+#include "Settings.h"
 #include "utils/Images.h"
 #include "utils/LetterIcons.h"
 #include "utils/CapsArrow.h"

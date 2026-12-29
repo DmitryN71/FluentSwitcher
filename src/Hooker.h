@@ -1,5 +1,9 @@
 ﻿#pragma once
 
+#include "globals.h"
+#include "KeyHold.h"
+#include "KeysCurState.h"
+#include "CMainWorker.h"
 #include "CapsLockOff.h"
 #include "CaretFlagPoke.h"
 

@@ -6,9 +6,7 @@
 #include "precompl.h"
 #include "globals.h"
 #include "KeyHold.h"
-#define private public
 #include "CaretFlag.h"
-#undef private
 #include "LayoutSound.h"
 #include "Translit.h"
 #include "json.hpp"
@@ -277,29 +275,28 @@ int main(int argc, char** argv) {
 		w.Start(unaware, false);
 		GetGUIThreadInfo(w.tid, &gti);
 		CaretFlag::SystemCaret(gti, rc);
-		flag.m_lay = (HKL)(ULONG_PTR)0x04190419;
-		flag.m_imgKey.clear();
+		flag.SetTestLayout((HKL)(ULONG_PTR)0x04190419);
 		flag.Place(w.top, rc, "test");
 		RECT f{};
-		GetWindowRect(flag.m_wnd, &f);
+		GetWindowRect(flag.WindowHandle(), &f);
 		UINT dpiX = 96, dpiY = 96;
 		GetDpiForMonitor(MonitorFromPoint({ rc.left, rc.top }, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &dpiX, &dpiY);
 		int s = std::max(1, MulDiv(1, dpiX, 96));
-		Check(kind + "flag shown", IsWindowVisible(flag.m_wnd) != FALSE);
+		Check(kind + "flag shown", IsWindowVisible(flag.WindowHandle()) != FALSE);
 		Check(kind + std::format("flag picture {}x{} for {} dpi", f.right - f.left, f.bottom - f.top, dpiX),
 			std::abs((f.right - f.left) - MulDiv(20, dpiX, 96)) <= 2);
 		Check(kind + "flag under the caret, from its left edge",
-			f.left + flag.m_bbox.left == rc.left && f.top + flag.m_bbox.top == rc.bottom + 2 * s,
-			std::format("flag {} visible part {}", R(f), R(flag.m_bbox)));
+			f.left + flag.VisibleBbox().left == rc.left && f.top + flag.VisibleBbox().top == rc.bottom + 2 * s,
+			std::format("flag {} visible part {}", R(f), R(flag.VisibleBbox())));
 		cfg_details::g_config.load()->caret_flag_place = 1;
 		flag.Place(w.top, rc, "test");
-		GetWindowRect(flag.m_wnd, &f);
+		GetWindowRect(flag.WindowHandle(), &f);
 		Check(kind + "\"above\": flag over the caret",
-			f.left + flag.m_bbox.left == rc.left && f.top + flag.m_bbox.bottom == rc.top - 2 * s,
-			std::format("flag {} visible part {}", R(f), R(flag.m_bbox)));
+			f.left + flag.VisibleBbox().left == rc.left && f.top + flag.VisibleBbox().bottom == rc.top - 2 * s,
+			std::format("flag {} visible part {}", R(f), R(flag.VisibleBbox())));
 		cfg_details::g_config.load()->caret_flag_place = 0;
 		flag.Hide();
-		Check(kind + "flag hidden", !IsWindowVisible(flag.m_wnd));
+		Check(kind + "flag hidden", !IsWindowVisible(flag.WindowHandle()));
 		w.Stop();
 	}
 
@@ -1041,7 +1038,7 @@ int main(int argc, char** argv) {
 				CaretProbe::BelongsToRequest(uia, el, rTree, outPid, &outHwnd) && outPid == srvPid && outHwnd != nullptr);
 
 			outPid = 0; outHwnd = nullptr;
-			CaretProbe::Request rForeign{ .fg = flag.m_wnd, .focus = flag.m_wnd, .pid = 999999, .focusPid = 999999 };
+			CaretProbe::Request rForeign{ .fg = flag.WindowHandle(), .focus = flag.WindowHandle(), .pid = 999999, .focusPid = 999999 };
 			Check("WebView2 BelongsToRequest: rejects foreign window", !CaretProbe::BelongsToRequest(uia, el, rForeign, outPid, &outHwnd));
 		}
 		else {

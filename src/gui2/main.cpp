@@ -192,8 +192,8 @@ void StartGui(std::function<void()> onExit = {}) {
 		const bool now = IconMgr::CapsShown();
 		if (now == capsShown && !pressed) return;
 		capsShown = now;
-		if (!pressed) CaretFlagPoke(0, true);
-		mouseFlag.OnLayout(0);
+		if (!pressed) CaretFlagPoke(0, CaretFlagDetails::PokeLayoutOrCaps);
+		mouseFlag.OnLayout(0, FlagShowReason::Layout);
 	};
 
 	// Буквы вместо флага - цвета текста панели задач: сменилась её тема (светлая / тёмная) - перерисовать значок.
@@ -750,7 +750,7 @@ void StartGui(std::function<void()> onExit = {}) {
 				}
 				trayIcon.Update((HKL)wParam);
 				caretFlag.OnLayout((HKL)wParam);
-				mouseFlag.OnLayout((HKL)wParam);
+				mouseFlag.OnLayout((HKL)wParam, FlagShowReason::Layout, wParam == 0);
 				if (wParam)
 					layoutSound.OnLayout((HKL)wParam, lParam != 0, conf_get_unsafe()->IsSkipProgramTop());
 				else

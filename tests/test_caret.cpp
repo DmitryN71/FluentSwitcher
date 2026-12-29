@@ -565,10 +565,9 @@ int main(int argc, char** argv) {
 		const auto file = nlohmann::json::parse(ss.str());
 		// 54 since 1.5.16: nine settings left from SimpleSwitcher were removed (theme, ui_skin, logLevel, separate_ext_mode,
 		// treat_as_letters, fClipboardClearFormat, SkipLowLevelInjectKeys, ShowLangsInTrayMenu, ShowReminderInTrayMenu);
-		// 55 since 1.5.20 (flag_capslock); 57 since 1.6.0 (update_rules, update_beta), 58 with layouts_away,
-		// 62 since 1.7.0 Stage 3 (autoswitch_learn, work_in_remote_manual, work_in_remote_autoswitch, ui_wordlist_sort)
-		// plus the hotkeys object.
-		Check("settings file: 62 fields and the hotkeys", file.size() == 63, std::format("{}", file.size()));
+		// 62 since 1.7.0 Stage 3; 69 since 1.7.0 Stage 4 (caret_flag_pause_ms, brief_on_layout/window/field/click,
+		// flag_hide_primary, flag_primary_layout) plus the hotkeys object.
+		Check("settings file: 69 fields and the hotkeys", file.size() == 70, std::format("{}", file.size()));
 		for (const char* gone : { "theme", "ui_skin", "logLevel", "separate_ext_mode", "treat_as_letters", "fClipboardClearFormat",
 		                          "SkipLowLevelInjectKeys", "ShowLangsInTrayMenu", "ShowReminderInTrayMenu" })
 			Check(std::format("settings file: no {}", gone), !file.contains(gone));
@@ -1123,6 +1122,51 @@ int main(int argc, char** argv) {
 		      saved.value("ui_wordlist_sort", std::string()) == "never=0;always=2;caps=1;programs=0");
 		Check("hk_AddToNeverSwitch default empty", saved["hotkeys"].value("hk_AddToNeverSwitch", std::string("?")).empty());
 		Check("hk_AddToAlwaysSwitch default empty", saved["hotkeys"].value("hk_AddToAlwaysSwitch", std::string("?")).empty());
+
+		// Stage 4 (Plan 11): ShowReason filtering, TypingPause, flag_hide_primary (+ CapsLock override),
+		// and legacy config backward compatibility (all brief_on_* default true).
+		writeJson(R"({ "caret_flag": 2, "mouse_flag": 2 })");
+		ProgramConfig cLegacy;
+		Check("Stage 4 legacy config loads ok", cfg_details::LoadConfig(cLegacy, false) == TStatus::SW_ERR_SUCCESS);
+		Check("Stage 4 legacy defaults keep all brief triggers true",
+		      cLegacy.brief_on_layout && cLegacy.brief_on_window && cLegacy.brief_on_field && cLegacy.brief_on_click &&
+		      cLegacy.caret_flag_pause_ms == 700 && !cLegacy.flag_hide_primary && cLegacy.flag_primary_layout.empty());
+
+		ProgramConfig cBrief;
+		cBrief.brief_on_click = false;
+		cBrief.brief_on_field = false;
+		Check("ShowReason: click disabled -> ignored", !CaretFlag::ShouldBrief(cBrief, FlagShowReason::Click));
+		Check("ShowReason: field disabled -> ignored", !CaretFlag::ShouldBrief(cBrief, FlagShowReason::Field));
+		Check("ShowReason: layout enabled -> allowed", CaretFlag::ShouldBrief(cBrief, FlagShowReason::Layout));
+		Check("ShowReason: window enabled -> allowed", CaretFlag::ShouldBrief(cBrief, FlagShowReason::Window));
+
+		ProgramConfig cPrimary;
+		cPrimary.flag_hide_primary = true;
+		cPrimary.flag_primary_layout = "0x4090409";
+		const HKL enLay = (HKL)(UINT_PTR)0x04090409;
+		const HKL ruLay = (HKL)(UINT_PTR)0x04190419;
+		Check("flag_hide_primary: hides on primary layout", CaretFlag::HiddenByPrimary(cPrimary, enLay, false));
+		Check("flag_hide_primary: shows on secondary layout", !CaretFlag::HiddenByPrimary(cPrimary, ruLay, false));
+		Check("flag_hide_primary: CapsLock overrides and shows even on primary layout",
+		      !CaretFlag::HiddenByPrimary(cPrimary, enLay, true));
+		cPrimary.flag_hide_primary = false;
+		Check("flag_hide_primary off: shows on primary layout", !CaretFlag::HiddenByPrimary(cPrimary, enLay, false));
+
+		// TypingPause state transition on CaretFlag instance (caret_flag == 3).
+		{
+			auto prev = conf_get_unsafe();
+			auto p = std::make_shared<ProgramConfig>(*prev);
+			p->caret_flag = 3;
+			p->caret_flag_pause_ms = 700;
+			cfg_details::g_config.store(p);
+			CaretFlag flag;
+			Check("TypingPause: starts ready", flag.IsPauseReady());
+			flag.TestTypingKey();
+			Check("TypingPause: typing key hides and waits for pause", !flag.IsPauseReady());
+			flag.TestPauseElapsed();
+			Check("TypingPause: pause elapsed restores ready", flag.IsPauseReady());
+			cfg_details::g_config.store(std::const_pointer_cast<ProgramConfig>(prev));
+		}
 	}
 
 	if (failed) {

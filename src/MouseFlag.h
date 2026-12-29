@@ -11,6 +11,7 @@
 #pragma once
 
 #include "globals.h"
+#include "CaretFlag.h"
 #include "IconManager.h"
 #include "MouseCursor.h"
 #include "RemoteDesktop.h"
@@ -42,7 +43,7 @@ public:
 
 	// Раскладка сменилась; 0 - та же (настройки перечитаны, FluentSwitcher включили или выключили). "Ненадолго" - на
 	// caret_flag_brief_ms, как флаг у текстового курсора (Дмитрий, 16.10.2026: "почему он не прячется по таймауту?").
-	void OnLayout(HKL lay) {
+	void OnLayout(HKL lay, FlagShowReason reason = FlagShowReason::Layout, bool reload = false) {
 		if (lay) m_lay = lay;
 		if (!m_lay) m_lay = Utils::GetFocusedWndInfo().lay;
 		auto cfg = conf_get_unsafe();
@@ -51,17 +52,25 @@ public:
 			Off();
 			return;
 		}
-		HookFocus(mode == 2);
+		HookFocus(mode == 2 && cfg->brief_on_field);
 		if (Excluded(cfg)) {
 			StopTimer();
 			Restore();
+			return;
+		}
+		const bool caps = IconMgr::CapsShown();
+		if (CaretFlag::HiddenByPrimary(*cfg, m_lay, caps)) {
+			StopTimer();
+			Restore();
+			return;
+		}
+		if (mode == 2 && !reload && !CaretFlag::ShouldBrief(*cfg, reason)) {
 			return;
 		}
 		const std::wstring id = Utils::GetNameForHKL_simple(m_lay);
 		const std::string look = cfg->mouse_flag_set.empty() ? cfg->caret_flag_set : cfg->mouse_flag_set;
 		const int opacity = std::clamp(cfg->mouse_flag_opacity, 10, 100);
 		const uint32_t fill = IconMgr::BadgeFill(m_lay); // цвет плашки (буквы) и стрелка CapsLock
-		const bool caps = IconMgr::CapsShown();
 		const std::wstring key = id + L"|" + StrUtils::Convert(look) + (cfg->useBritishFlag ? L"|gb" : L"") + L"|" +
 			std::to_wstring(opacity) + std::format(L"|{:06x}|{}", fill, caps);
 		// Картинки для этого флага нет (раскладка без флага в наборе) - не искать её снова на каждое событие.
@@ -77,10 +86,10 @@ public:
 	// у текстового курсора; "всегда" - вдруг пришли в приложение из «Не работать в приложениях» или ушли из него. Раскладка -
 	// как у движка (WM_LayNotif): поля с фокусом, не окна впереди - у приложений Магазина впереди рамка ApplicationFrameHost
 	// со своей раскладкой (ревью 18.10.2026: флаг показывал не ту раскладку, что значок у часов).
-	void OnWindow() {
+	void OnWindow(FlagShowReason reason = FlagShowReason::Window) {
 		if (!conf_get_unsafe()->mouse_flag) return;
 		if (HKL lay = Utils::GetFocusedWndInfo().lay) m_lay = lay;
-		OnLayout(0);
+		OnLayout(0, reason, false);
 	}
 
 	// По WM_SETTINGCHANGE / WM_DISPLAYCHANGE (WinTray::listener): в параметрах Windows сменили схему, размер или цвет
@@ -240,7 +249,7 @@ private:
 	static void CALLBACK OnFocusTimer(HWND, UINT, UINT_PTR, DWORD) {
 		if (!s_instance) return;
 		s_instance->StopFocusTimer();
-		s_instance->OnWindow();
+		s_instance->OnWindow(FlagShowReason::Field);
 	}
 
 	// Всё выключить: флаг не показывается.

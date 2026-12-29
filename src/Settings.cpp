@@ -152,6 +152,13 @@ namespace nlohmann {
 		caret_flag_place, \
 		caret_flag_opacity, \
 		caret_flag_brief_ms, \
+		caret_flag_pause_ms, \
+		brief_on_layout, \
+		brief_on_window, \
+		brief_on_field, \
+		brief_on_click, \
+		flag_hide_primary, \
+		flag_primary_layout, \
 		mouse_flag, \
 		mouse_flag_set, \
 		mouse_flag_opacity, \

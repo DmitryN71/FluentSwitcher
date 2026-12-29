@@ -543,13 +543,21 @@ LRESULT CALLBACK Hooker::HookerKeyboard::LowLevelKeyboardProc(
 		}
 	}
 
-	CaretFlagPoke(40); // набор и стрелки двигают каретку, Ctrl+Shift меняет раскладку
+	// Печатные клавиши в режиме "При паузе в наборе" прячут флажок и перезапускают таймер паузы.
+	{
+		const auto* k = (KBDLLHOOKSTRUCT*)lParam;
+		const bool down = !TestFlag(k->flags, LLKHF_UP);
+		const UINT vk = k->vkCode;
+		const bool typingKey = down && (KeyHold::IsLetterKey(vk) || (vk >= '0' && vk <= '9') ||
+			vk == VK_SPACE || vk == VK_BACK || vk == VK_RETURN || vk == VK_TAB || vk == VK_OEM_PLUS || vk == VK_OEM_MINUS);
+		CaretFlagPoke(40, typingKey ? CaretFlagDetails::PokeTypingKey : CaretFlagDetails::PokeNormal);
+	}
 
 	// Стрелка CapsLock у флага (flag_capslock): только после caps_off.Swallow, чтобы подавленный физический CapsLock
 	// не мигал флажком.
 	if (const auto* k = (KBDLLHOOKSTRUCT*)lParam; k->vkCode == VK_CAPITAL && TestFlag(k->flags, LLKHF_UP) &&
 		conf_get_unsafe()->flag_capslock) {
-		CaretFlagPoke(60, true);
+		CaretFlagPoke(60, CaretFlagDetails::PokeLayoutOrCaps);
 		PostGuiMessage(WM_CapsLockNotif, 0, 0);
 	}
 

@@ -194,7 +194,7 @@ private:
 					CaretMark();
 				// Щелчок двигает каретку. Отпустили левую - курсор могли поставить в поле: в режиме
 				// "ненадолго" флажок показывается и от этого (браузеры о фокусе внутри страницы Windows не сообщают).
-				CaretFlagPoke(80, wParam == WM_LBUTTONUP);
+				CaretFlagPoke(80, wParam == WM_LBUTTONUP ? CaretFlagDetails::PokeClick : CaretFlagDetails::PokeNormal);
 			}
 		}
 

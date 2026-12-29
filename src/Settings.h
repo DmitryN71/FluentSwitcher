@@ -278,13 +278,34 @@ public:
 	uint32_t retype_delay_ms = 8;
 	//int inject_delay_after_lang_ms = 0;
 	// Флажок раскладки у текстового курсора (CaretFlag.h): 0 - нет, 1 - всегда, 2 - ненадолго после смены
-	// раскладки или окна (caret_flag_brief_ms). Размер - в точках при 100 % (картинка набора флагов ближайшего
-	// размера). Место: 0 - под кареткой, 1 - над ней. Непрозрачность - в процентах.
+	// раскладки или окна (caret_flag_brief_ms), 3 - при паузе в наборе (caret_flag_pause_ms).
 	int caret_flag = 1;
 	int caret_flag_size = 20;
 	int caret_flag_place = 0;
 	int caret_flag_opacity = 60;
 	int caret_flag_brief_ms = 2000;
+	int caret_flag_pause_ms = 700;
+	// Раздельные триггеры режима "Ненадолго" (План 11, 1.7.0; по умолчанию все true для 100 % совместимости).
+	bool brief_on_layout = true;
+	bool brief_on_window = true;
+	bool brief_on_field = true;
+	bool brief_on_click = true;
+	// Показывать флажок у курсора и на указателе мыши только для не-основной раскладки (значок в трее всегда виден).
+	bool flag_hide_primary = false;
+	string flag_primary_layout; // пусто / "0" = системная раскладка Windows по умолчанию, либо hex HKL из layouts_info
+
+	bool IsPrimaryLayout(HKL lay) const {
+		if (!lay) return false;
+		HKL primary = nullptr;
+		if (!flag_primary_layout.empty() && flag_primary_layout != "0") {
+			StrUtils::ToInt(flag_primary_layout, primary);
+		} else {
+			SystemParametersInfoW(SPI_GETDEFAULTINPUTLANG, 0, &primary, 0);
+			if (!primary && !layouts_info.info.empty()) primary = layouts_info.info.front().layout;
+		}
+		if (!primary) return false;
+		return (uint32_t)(UINT_PTR)primary == (uint32_t)(UINT_PTR)lay;
+	}
 	// Флаг раскладки на указателе мыши над текстом (MouseFlag.h): подменённый указатель-текст Windows. Как caret_flag:
 	// 0 - нет, 1 - всегда, 2 - ненадолго после смены раскладки (caret_flag_brief_ms). Вид - свой (папка или "Letters",
 	// как caret_flag_set; Дмитрий, 16.10.2026: "кто-нибудь захочет у каретки флаги, а у курсора - буквы"), пусто - как у

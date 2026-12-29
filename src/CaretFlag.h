@@ -2,6 +2,14 @@
 
 #include "CaretProbe.h"
 
+enum class FlagShowReason {
+	Layout,
+	Window,
+	Field,
+	Click,
+	TypingPause,
+};
+
 class CaretFlag {
 public:
 	CaretFlag();
@@ -9,6 +17,10 @@ public:
 
 	// Горизонтальный clamp: флажок не обрезается у правого/левого края рабочей области и не уезжает на соседний монитор.
 	static int ClampX(int x, const RECT& bbox, const RECT& work);
+
+	// Политика показа (План 11, покрыта тестами в test_caret.cpp).
+	static bool ShouldBrief(const ProgramConfig& cfg, FlagShowReason reason);
+	static bool HiddenByPrimary(const ProgramConfig& cfg, HKL lay, bool capsShown);
 
 	// Сообщение о раскладке (WM_LayNotif): lay - новая; 0 - перечитать настройки (окно настроек, вкл./выкл.).
 	void OnLayout(HKL lay);
@@ -54,6 +66,7 @@ private:
 	bool m_visible = false;
 	HWND m_shownFg = nullptr;
 	ULONGLONG m_showUntil = 0;   // режим "ненадолго": до этого времени
+	bool m_pauseReady = true;    // режим "при паузе в наборе": пауза выдержана (или смена раскладки/окна)
 	HKL m_lay = 0;
 	std::wstring m_imgKey;       // какая картинка в окне
 	RECT m_bbox{};               // видимая (непрозрачная) часть картинки
@@ -68,14 +81,16 @@ private:
 	std::string Where(HWND fg);
 	void HideBecause(const char* why, HWND fg = nullptr);
 
-	enum : UINT_PTR { TimerUpdate = 1, TimerBrief = 2, TimerRecheck = 3 };
+	enum : UINT_PTR { TimerUpdate = 1, TimerBrief = 2, TimerRecheck = 3, TimerPause = 4 };
 
 	void Poke(UINT delay);
 	// Толчок от события Windows: может спрашивать и окно, где каретки не нашлось.
 	void EventPoke(UINT delay);
 
-	// Режим "ненадолго": показать на caret_flag_brief_ms.
-	void Brief();
+	// Режим "ненадолго": показать на caret_flag_brief_ms, если триггер reason включен.
+	void Brief(FlagShowReason reason = FlagShowReason::Layout);
+	void OnTypingKey();
+	void OnPauseElapsed();
 
 
 	void Unhook();
@@ -145,6 +160,9 @@ public:
 	HWND WindowHandle() const { return m_wnd; }
 	const RECT& VisibleBbox() const { return m_bbox; }
 	void SetTestLayout(HKL lay) { m_lay = lay; m_imgKey.clear(); }
+	bool IsPauseReady() const { return m_pauseReady; }
+	void TestTypingKey() { OnTypingKey(); }
+	void TestPauseElapsed() { OnPauseElapsed(); }
 	bool Excluded(DWORD pid1, DWORD pid2 = 0);
 	void Hide();
 	static bool ReadOnlyEdit(HWND w);

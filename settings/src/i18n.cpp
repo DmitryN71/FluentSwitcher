@@ -708,6 +708,28 @@ const std::unordered_map<std::string, const char*>& English()
         { "Выключите, если FluentSwitcher стоит и на удаленном компьютере – иначе автопереключение сработает на "
           "обеих сторонах",
           "Turn off if FluentSwitcher also runs on the remote computer – otherwise auto switch fires on both sides" },
+        { "При паузе в наборе", "On typing pause" },
+        { "Пауза до показа флага", "Pause before showing the flag" },
+        { "В режиме «При паузе в наборе»: через сколько времени после остановки набора показать флаг",
+          "In \"On typing pause\" mode: how long after you stop typing to show the flag" },
+        { "0,7 секунды", "0.7 seconds" },
+        { "1,5 секунды", "1.5 seconds" },
+        { "Когда показывать «ненадолго»", "When to show \"for a moment\"" },
+        { "Выберите события, после которых появляется флаг в режиме «Ненадолго»",
+          "Choose which events show the flag in \"For a moment\" mode" },
+        { "Смена раскладки и CapsLock", "Layout change and CapsLock" },
+        { "Переход в другое окно", "Switching to another window" },
+        { "Переход в другое поле", "Moving to another input field" },
+        { "Клик мышью в поле", "Clicking inside a field" },
+        { "Только для не-основной раскладки", "Only for non-primary layout" },
+        { "Скрывать флаг у курсора и на указателе мыши для основной раскладки (значок в трее остается виден "
+          "всегда; при включенном CapsLock флаг со стрелкой все равно показывается)",
+          "Hide the caret and mouse pointer flags for the primary layout (the tray icon always stays visible; "
+          "when CapsLock is on, the flag with the arrow is still shown)" },
+        { "Как в Windows (по умолчанию)", "Windows default" },
+        { "Основная раскладка", "Primary layout" },
+        { "Для этой раскладки флаг у курсора и на указателе мыши будет скрыт",
+          "The caret and mouse pointer flags will stay hidden for this layout" },
     };
     return table;
 }

@@ -62,7 +62,11 @@ void SettingsFrame::BuildIndicators()
     Group(T("У текстового курсора"));
     FluentChoice* caret = static_cast<FluentChoice*>(
         Numbers(T("Флаг у текстового курсора"), T("Показывает раскладку там, где вы печатаете"), "caret_flag", 1,
-                { 1, 2, 0 }, { T("Всегда"), T("Ненадолго"), T("Не показывать") }));
+                { 1, 2, 3, 0 }, { T("Всегда"), T("Ненадолго"), T("При паузе в наборе"), T("Не показывать") }));
+    wxWindow* pauseMs = Numbers(T("Пауза до показа флага"),
+                                T("В режиме «При паузе в наборе»: через сколько времени после остановки набора показать флаг"),
+                                "caret_flag_pause_ms", 700, { 500, 700, 1000, 1500, 2000 },
+                                { T("0,5 секунды"), T("0,7 секунды"), T("1 секунда"), T("1,5 секунды"), T("2 секунды") });
     FluentChoice* caretLook = static_cast<FluentChoice*>(
         FlagLook(T("Вид флага"), T("Флаг раскладки или её буквы на плашке"), "caret_flag_set", false));
     const std::vector<wxWindow*> caretRows = {
@@ -103,6 +107,64 @@ void SettingsFrame::BuildIndicators()
     wxWindow* brief = Numbers(T("Сколько показывать «ненадолго»"), T("После смены раскладки, окна или поля ввода"),
                               "caret_flag_brief_ms", 2000, { 1000, 2000, 3000, 5000, 10000 },
                               { T("1 секунду"), T("2 секунды"), T("3 секунды"), T("5 секунд"), T("10 секунд") });
+    // Compact 2x2 toggles for brief-mode triggers (Plan 11, 1.7.0).
+    wxWindow* briefTriggersCard = nullptr;
+    AddSettingsCard(m_page, m_column, T("Когда показывать «ненадолго»"),
+                    T("Выберите события, после которых появляется флаг в режиме «Ненадолго»"),
+                    [this, &briefTriggersCard](wxWindow* card) {
+                        briefTriggersCard = card;
+                        wxPanel* panel = new wxPanel(card);
+                        panel->SetBackgroundColour(card->GetBackgroundColour());
+                        wxFlexGridSizer* grid = new wxFlexGridSizer(2, card->FromDIP(8), card->FromDIP(24));
+                        grid->AddGrowableCol(0, 1);
+                        grid->AddGrowableCol(1, 1);
+                        const std::pair<const char*, wxString> items[] = {
+                            { "brief_on_layout", T("Смена раскладки и CapsLock") },
+                            { "brief_on_window", T("Переход в другое окно") },
+                            { "brief_on_field", T("Переход в другое поле") },
+                            { "brief_on_click", T("Клик мышью в поле") },
+                        };
+                        for (const auto& [key, label] : items)
+                        {
+                            wxBoxSizer* cell = new wxBoxSizer(wxHORIZONTAL);
+                            ToggleSwitch* sw = new ToggleSwitch(panel, m_edit.GetBool(key, true));
+                            sw->onChange = [this, sw, key] {
+                                m_edit.SetBool(key, sw->IsOn());
+                                Changed();
+                            };
+                            cell->Add(sw, 0, wxALIGN_CENTER_VERTICAL);
+                            cell->Add(FluentText(panel, label, 9, g.text), 0, wxALIGN_CENTER_VERTICAL | wxLEFT, card->FromDIP(8));
+                            grid->Add(cell, 0, wxALIGN_CENTER_VERTICAL);
+                        }
+                        panel->SetSizer(grid);
+                        return panel;
+                    }, true);
+    ToggleSwitch* hidePrimary = static_cast<ToggleSwitch*>(
+        Toggle(T("Только для не-основной раскладки"),
+               T("Скрывать флаг у курсора и на указателе мыши для основной раскладки (значок в трее остается виден "
+                 "всегда; при включенном CapsLock флаг со стрелкой все равно показывается)"),
+               "flag_hide_primary", false));
+    wxArrayString primaryValues = { wxString() };
+    wxArrayString primaryNames = { T("Как в Windows (по умолчанию)") };
+    if (const auto lays = std::as_const(m_edit).Json().find("layouts_info");
+        lays != std::as_const(m_edit).Json().end() && lays->is_array())
+    {
+        for (const auto& item : *lays)
+        {
+            if (!item.is_object()) continue;
+            const wxString hkl = FromUtf8(item.value("layout", std::string()));
+            if (hkl.empty()) continue;
+            primaryValues.Add(hkl);
+            primaryNames.Add(LayoutName(hkl));
+        }
+    }
+    const wxString curPrimary = m_edit.GetString("flag_primary_layout", wxString());
+    int primarySel = primaryValues.Index(curPrimary);
+    if (primarySel == wxNOT_FOUND) primarySel = 0;
+    wxWindow* primaryChoice = Choice(T("Основная раскладка"),
+                                     T("Для этой раскладки флаг у курсора и на указателе мыши будет скрыт"),
+                                     primaryNames, primarySel,
+                                     [this, primaryValues](int i) { m_edit.SetString("flag_primary_layout", primaryValues[i]); });
     wxWindow* caps = Toggle(T("CapsLock у флага"),
                             T("Пока включён CapsLock, у флага – красная стрелка вверх: у текстового курсора справа от "
                               "флага, на указателе мыши – слева от палочки. Нажали CapsLock – флаг показывается и в "
@@ -112,15 +174,26 @@ void SettingsFrame::BuildIndicators()
     // настройки прозрачности и типа флагов ... должны быть grayed out"): a flag's own rows while it is not shown; "for a
     // moment" while neither flag shows for a moment - the pointer's takes that time too; CapsLock while neither flag is
     // shown; the badges' colours while nothing shows letters (PaleBadgeColors).
-    const auto pale = [this, brief, caretRows, mouseRows, caps] {
+    const auto pale = [this, brief, briefTriggersCard, pauseMs, caretRows, mouseRows, hidePrimary, primaryChoice, caps] {
         const int caretMode = m_edit.GetInt("caret_flag", 1), mouseMode = m_edit.GetInt("mouse_flag", 0);
+        const bool anyFlag = caretMode != 0 || mouseMode != 0;
+        const bool anyBrief = caretMode == 2 || mouseMode == 2;
         for (wxWindow* row : caretRows)
             EnableSettingsCard(row->GetParent(), caretMode != 0);
+        EnableSettingsCard(pauseMs->GetParent(), caretMode == 3);
         for (wxWindow* row : mouseRows)
             EnableSettingsCard(row->GetParent(), mouseMode != 0);
-        EnableSettingsCard(brief->GetParent(), caretMode == 2 || mouseMode == 2);
-        EnableSettingsCard(caps->GetParent(), caretMode != 0 || mouseMode != 0);
+        EnableSettingsCard(brief->GetParent(), anyBrief);
+        if (briefTriggersCard)
+            EnableSettingsCard(briefTriggersCard, anyBrief);
+        EnableSettingsCard(hidePrimary->GetParent(), anyFlag);
+        EnableSettingsCard(primaryChoice->GetParent(), anyFlag && hidePrimary->IsOn());
+        EnableSettingsCard(caps->GetParent(), anyFlag);
         PaleBadgeColors();
+    };
+    hidePrimary->onChange = [pale, save = hidePrimary->onChange] {
+        save();
+        pale();
     };
     for (FluentChoice* choice : { caret, mouse, caretLook, mouseLook })
         choice->onChange = [pale, save = choice->onChange] {

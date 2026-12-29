@@ -11,6 +11,13 @@ namespace CaretFlagDetails {
 	constexpr UINT WM_Poke = WM_APP + 0x51;
 	constexpr UINT WM_ProbeDone = WM_APP + 0x52;
 
+	enum PokeReason : LPARAM {
+		PokeNormal = 0,       // движение каретки / прокрутка (не триггер "ненадолго")
+		PokeClick = 1,        // клик мышью в поле (brief_on_click)
+		PokeLayoutOrCaps = 2, // смена раскладки / CapsLock (brief_on_layout)
+		PokeTypingKey = 3,    // печатная клавиша: в режиме "При паузе в наборе" прячет флажок и перезапускает таймер
+	};
+
 	// Системная каретка окна впереди в последний раз, когда нажали кнопку мыши или сменилось окно (CaretMark).
 	struct Mark {
 		HWND wnd = nullptr;
@@ -20,11 +27,14 @@ namespace CaretFlagDetails {
 	inline Mark g_mark;
 }
 
-// brief - повод показаться в режиме "ненадолго" (щелчок мышью: курсор могли поставить в поле).
-inline void CaretFlagPoke(UINT delay = 40, bool brief = false) {
+// reason - причина толчка (клик, CapsLock/раскладка, печатная клавиша).
+inline void CaretFlagPoke(UINT delay = 40, CaretFlagDetails::PokeReason reason = CaretFlagDetails::PokeNormal) {
 	if (HWND wnd = CaretFlagDetails::g_wnd.load(std::memory_order_relaxed)) {
-		PostMessage(wnd, CaretFlagDetails::WM_Poke, delay, brief);
+		PostMessage(wnd, CaretFlagDetails::WM_Poke, delay, (LPARAM)reason);
 	}
+}
+inline void CaretFlagPoke(UINT delay, bool brief) {
+	CaretFlagPoke(delay, brief ? CaretFlagDetails::PokeClick : CaretFlagDetails::PokeNormal);
 }
 
 // Запомнить, где сейчас системная каретка окна впереди: перехват мыши - на нажатии кнопки и прокрутке колесом, до

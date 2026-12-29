@@ -30,10 +30,29 @@ int CaretFlag::ClampX(int x, const RECT& bbox, const RECT& work) {
 	return std::clamp(x, minX, maxX);
 }
 
+bool CaretFlag::ShouldBrief(const ProgramConfig& cfg, FlagShowReason reason) {
+	switch (reason) {
+	case FlagShowReason::Layout: return cfg.brief_on_layout;
+	case FlagShowReason::Window: return cfg.brief_on_window;
+	case FlagShowReason::Field: return cfg.brief_on_field;
+	case FlagShowReason::Click: return cfg.brief_on_click;
+	case FlagShowReason::TypingPause: return true;
+	}
+	return true;
+}
+
+bool CaretFlag::HiddenByPrimary(const ProgramConfig& cfg, HKL lay, bool capsShown) {
+	return cfg.flag_hide_primary && !capsShown && cfg.IsPrimaryLayout(lay);
+}
+
 void CaretFlag::OnLayout(HKL lay) {
 	if (lay == 0) {
 		Refresh();
 		return;
+	}
+	if (conf_get_unsafe()->caret_flag == 3) {
+		m_pauseReady = true;
+		if (m_wnd) KillTimer(m_wnd, TimerPause);
 	}
 	Poke(0);
 }
@@ -46,10 +65,13 @@ void CaretFlag::Refresh() {
 	{
 		auto cfg = conf_get_unsafe();
 		const auto folder = PathUtils::GetPath_folder_noLower2() / L"Flags" / StrUtils::Convert(cfg->caret_flag_set);
-		LOG_ANY("caret flag: settings - {} (caret_flag {}), look {}{}, size {}, place {}, opacity {}",
-			cfg->caret_flag == 1 ? "always" : cfg->caret_flag == 2 ? "for a moment" : "off", cfg->caret_flag,
+		const char* modeName = cfg->caret_flag == 1 ? "always"
+			: cfg->caret_flag == 2 ? "for a moment"
+			: cfg->caret_flag == 3 ? "on typing pause" : "off";
+		LOG_ANY("caret flag: settings - {} (caret_flag {}), look {}{}, size {}, place {}, opacity {}, pause {} ms, hide_primary {}",
+			modeName, cfg->caret_flag,
 			cfg->caret_flag_set, LetterIcons::Is(cfg->caret_flag_set) || std::filesystem::is_directory(folder) ? "" : " (no such folder)",
-			cfg->caret_flag_size, cfg->caret_flag_place, cfg->caret_flag_opacity);
+			cfg->caret_flag_size, cfg->caret_flag_place, cfg->caret_flag_opacity, cfg->caret_flag_pause_ms, cfg->flag_hide_primary);
 	}
 	int mode = conf_get_unsafe()->caret_flag;
 	if (mode == 0) {
@@ -57,13 +79,15 @@ void CaretFlag::Refresh() {
 		Hide();
 		return;
 	}
+	m_pauseReady = true;
+	if (m_wnd) KillTimer(m_wnd, TimerPause);
 	if (!m_hookSys) {
 		auto flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
 		m_hookSys = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr, OnEvent, 0, 0, flags);
 		m_hookFocus = SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS, nullptr, OnEvent, 0, 0, flags);
 		IFW_LOG(m_hookSys && m_hookFocus);
 	}
-	Brief();
+	Brief(FlagShowReason::Layout);
 	EventPoke(0);
 }
 
@@ -115,12 +139,27 @@ void CaretFlag::EventPoke(UINT delay) {
 	Poke(delay);
 }
 
-void CaretFlag::Brief() {
+void CaretFlag::Brief(FlagShowReason reason) {
 	auto cfg = conf_get_unsafe();
 	if (cfg->caret_flag != 2) return;
+	if (!ShouldBrief(*cfg, reason)) return;
 	UINT ms = (UINT)std::clamp(cfg->caret_flag_brief_ms, 300, 60000);
 	m_showUntil = GetTickCount64() + ms;
 	SetTimer(m_wnd, TimerBrief, ms + 100, nullptr);
+}
+
+void CaretFlag::OnTypingKey() {
+	auto cfg = conf_get_unsafe();
+	if (cfg->caret_flag != 3) return;
+	m_pauseReady = false;
+	Hide();
+	const UINT ms = (UINT)std::clamp(cfg->caret_flag_pause_ms, 500, 2000);
+	if (m_wnd) SetTimer(m_wnd, TimerPause, ms, nullptr);
+}
+
+void CaretFlag::OnPauseElapsed() {
+	m_pauseReady = true;
+	if (m_wnd) EventPoke(0);
 }
 
 void CaretFlag::Hide() {
@@ -165,7 +204,11 @@ void CALLBACK CaretFlag::OnEvent(HWINEVENTHOOK, DWORD event, HWND, LONG idObject
 	case EVENT_SYSTEM_FOREGROUND:
 	case EVENT_OBJECT_FOCUS:
 		if (event == EVENT_SYSTEM_FOREGROUND) CaretMark(); // где каретка нового окна сейчас (CaretMoved)
-		self->Brief();
+		self->Brief(event == EVENT_SYSTEM_FOREGROUND ? FlagShowReason::Window : FlagShowReason::Field);
+		if (conf_get_unsafe()->caret_flag == 3 && event == EVENT_SYSTEM_FOREGROUND) {
+			self->m_pauseReady = true;
+			if (self->m_wnd) KillTimer(self->m_wnd, TimerPause);
+		}
 		self->EventPoke(event == EVENT_SYSTEM_FOREGROUND ? 80 : 40);
 		return;
 	case EVENT_SYSTEM_MOVESIZESTART:
@@ -198,16 +241,32 @@ LRESULT CALLBACK CaretFlag::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 	auto* self = s_inst;
 	if (self && hwnd == self->m_wnd) {
 		switch (msg) {
-		case CaretFlagDetails::WM_Poke:
-			if (lParam) { // щелчок: показаться (режим "ненадолго") и проверить ещё раз чуть позже
-				self->Brief();
+		case CaretFlagDetails::WM_Poke: {
+			const auto reason = (CaretFlagDetails::PokeReason)lParam;
+			if (reason == CaretFlagDetails::PokeTypingKey && conf_get_unsafe()->caret_flag == 3) {
+				self->OnTypingKey();
+				return 0;
+			}
+			if (reason == CaretFlagDetails::PokeClick) {
+				self->Brief(FlagShowReason::Click);
 				SetTimer(hwnd, TimerRecheck, 350, nullptr);
+			} else if (reason == CaretFlagDetails::PokeLayoutOrCaps) {
+				self->Brief(FlagShowReason::Layout);
+				if (conf_get_unsafe()->caret_flag == 3) {
+					self->m_pauseReady = true;
+					KillTimer(hwnd, TimerPause);
+				}
 			}
 			self->Poke((UINT)wParam);
 			return 0;
+		}
 		case WM_TIMER:
 			KillTimer(hwnd, wParam);
-			if (wParam == TimerUpdate || wParam == TimerBrief || wParam == TimerRecheck) self->Update();
+			if (wParam == TimerPause) {
+				self->OnPauseElapsed();
+			} else if (wParam == TimerUpdate || wParam == TimerBrief || wParam == TimerRecheck) {
+				self->Update();
+			}
 			return 0;
 		case CaretFlagDetails::WM_ProbeDone:
 			self->OnProbe();
@@ -339,13 +398,22 @@ void CaretFlag::Update() {
 		return HideBecause("an app of \"Don't work in apps\" or a remote desktop", fg);
 	if (const char* full = IsFullscreen(fg)) return HideBecause(full, fg);
 
-	// Раскладка сменилась - в режиме "ненадолго" это повод показаться.
+	// Раскладка сменилась - в режиме "ненадолго" это повод показаться (если brief_on_layout включен),
+	// а в режиме "при паузе в наборе" показываем сразу.
 	HKL lay = focused.lay;
 	if (lay && lay != m_lay) {
-		if (m_lay) Brief();
+		if (m_lay) {
+			Brief(FlagShowReason::Layout);
+			if (mode == 3) {
+				m_pauseReady = true;
+				if (m_wnd) KillTimer(m_wnd, TimerPause);
+			}
+		}
 		m_lay = lay;
 	}
 	if (mode == 2 && GetTickCount64() > m_showUntil) return HideBecause("for a moment: the time is over", fg);
+	if (mode == 3 && !m_pauseReady) return HideBecause("typing pause: waiting for pause", fg);
+	if (HiddenByPrimary(*cfg, m_lay, IconMgr::CapsShown())) return HideBecause("primary layout (hidden in settings)", fg);
 
 	GUITHREADINFO gti = { sizeof(gti) };
 	if (!GetGUIThreadInfo(focusTid, &gti) && (focusTid == tid || !GetGUIThreadInfo(tid, &gti)))

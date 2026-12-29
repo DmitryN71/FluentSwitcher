@@ -1,7 +1,7 @@
 #include <utility>
 #include <array>
 
-constexpr std::array<std::pair<const char*, const char*>, 45> _Localization_Ukrainian = {{
+constexpr std::array<std::pair<const char*, const char*>, 47> _Localization_Ukrainian = {{
     {"Enabled", "Увімкнено"},
     {"Settings", "Налаштування"},
     {"Change layout for last word", "Змінити розкладку останнього слова"},
@@ -33,6 +33,8 @@ constexpr std::array<std::pair<const char*, const char*>, 45> _Localization_Ukra
     {"switched", "само"},
     {"switched back", "повернули"},
     {"by hand", "вручну"},
+    {"backtrack undo", "відкат Backspace"},
+    {"backtrack fix", "перенабір Backspace"},
     {"Auto switch", "Автоперемикання"},
     {"Auto switch is on", "Автоперемикання увімкнено"},
     {"Auto switch is off", "Автоперемикання вимкнено"},

@@ -129,6 +129,7 @@ namespace nlohmann {
 		two_caps_undo, \
 		autoswitch, \
 		autoswitch_early, \
+		autoswitch_learn, \
 		autoswitch_exceptions, \
 		autoswitch_undo, \
 		autoswitch_force, \

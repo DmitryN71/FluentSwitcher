@@ -55,6 +55,13 @@ target_link_libraries(test_autoswitch PRIVATE user32 ole32 windowsapp shell32 ol
 set_target_properties(test_autoswitch PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
 add_test(NAME test_autoswitch_unit COMMAND test_autoswitch --unit --no-spellcheck WORKING_DIRECTORY "${FS_TEST_ROOT}")
 
+add_executable(test_backtrack_learner test_backtrack_learner.cpp "${FS_TEST_ROOT}/src/BacktrackLearner.cpp" "${FS_TEST_ROOT}/src/AutoSwitchEngine.cpp")
+target_compile_definitions(test_backtrack_learner PRIVATE UNICODE _UNICODE NOMINMAX)
+target_include_directories(test_backtrack_learner PRIVATE "${FS_TEST_ROOT}/src" "${FS_TEST_ROOT}/src/libtools" "${FS_TEST_ROOT}/extern" "${CMAKE_BINARY_DIR}/generated")
+target_link_libraries(test_backtrack_learner PRIVATE user32 ole32 windowsapp shell32 oleaut32 uuid advapi32)
+set_target_properties(test_backtrack_learner PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
+add_test(NAME test_backtrack_learner COMMAND test_backtrack_learner WORKING_DIRECTORY "${FS_TEST_ROOT}")
+
 # CoreLib-backed tests
 fs_add_core_test(test_words test_words.cpp)
 add_test(NAME test_words COMMAND test_words WORKING_DIRECTORY "${FS_TEST_ROOT}")

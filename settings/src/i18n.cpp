@@ -684,6 +684,16 @@ const std::unordered_map<std::string, const char*>& English()
         { "Как в московском метро: Obyavlenie", "As in the Moscow Metro: Obyavlenie" },
         { "Как в загранпаспорте: Obieiavlenie", "As in a passport: Obieiavlenie" },
         { "Не удалось перехватить клавиши – попробуйте еще раз", "Could not capture keys – try again" },
+        { "Автообучение списков", "Auto-learn word lists" },
+        { "Запоминать слова в «Не переключать» и «Переключать всегда» после трех отмен или ручных исправлений",
+          "Add words to \"Never switch\" and \"Always switch\" after three undos or manual fixes" },
+        { "Включено – после третьей отмены автопереключения (Shift дважды или Backspace со сменой раскладки) слово "
+          "попадает в «Не переключать», а после третьего ручного исправления – в «Переключать всегда». "
+          "Слова, которые уже есть в «Переключать всегда», и базовые частые слова языка при откате через Backspace "
+          "в исключения сами не уходят.\nВыключено – оба списка управляются только вручную",
+          "On – after the third auto-switch undo (Shift twice or Backspace + layout switch) a word goes to \"Never switch\", "
+          "and after the third manual fix – to \"Always switch\". Words already in \"Always switch\" and core frequent words "
+          "never move to exceptions automatically via Backspace.\nOff – both lists are managed manually only" },
     };
     return table;
 }

@@ -565,9 +565,9 @@ int main(int argc, char** argv) {
 		const auto file = nlohmann::json::parse(ss.str());
 		// 54 since 1.5.16: nine settings left from SimpleSwitcher were removed (theme, ui_skin, logLevel, separate_ext_mode,
 		// treat_as_letters, fClipboardClearFormat, SkipLowLevelInjectKeys, ShowLangsInTrayMenu, ShowReminderInTrayMenu);
-		// 55 since 1.5.20 (flag_capslock); 57 since 1.6.0 (update_rules, update_beta), 58 with layouts_away (and the
-		// hotkeys).
-		Check("settings file: 58 fields and the hotkeys", file.size() == 59, std::format("{}", file.size()));
+		// 55 since 1.5.20 (flag_capslock); 57 since 1.6.0 (update_rules, update_beta), 58 with layouts_away,
+		// 59 since 1.7.0 (autoswitch_learn) (plus the hotkeys object).
+		Check("settings file: 59 fields and the hotkeys", file.size() == 60, std::format("{}", file.size()));
 		for (const char* gone : { "theme", "ui_skin", "logLevel", "separate_ext_mode", "treat_as_letters", "fClipboardClearFormat",
 		                          "SkipLowLevelInjectKeys", "ShowLangsInTrayMenu", "ShowReminderInTrayMenu" })
 			Check(std::format("settings file: no {}", gone), !file.contains(gone));

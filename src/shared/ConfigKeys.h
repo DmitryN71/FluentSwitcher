@@ -42,6 +42,7 @@ inline constexpr const char* kTwoCapsExceptions = "two_caps_exceptions";
 inline constexpr const char* kTwoCapsUndo = "two_caps_undo";
 inline constexpr const char* kAutoswitch = "autoswitch";
 inline constexpr const char* kAutoswitchEarly = "autoswitch_early";
+inline constexpr const char* kAutoswitchLearn = "autoswitch_learn";
 inline constexpr const char* kAutoswitchExceptions = "autoswitch_exceptions";
 inline constexpr const char* kAutoswitchUndo = "autoswitch_undo";
 inline constexpr const char* kAutoswitchForce = "autoswitch_force";

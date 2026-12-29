@@ -227,8 +227,11 @@ bool WorkerImplement::AutoSwitchLastWord(bool afterSpace, bool atSign) {
         }
         return false;
     };
-    if (cfg->IsSkipProgramTop() || IsPasswordFocus() || ConsoleBlocked() || cfg->IsAutoSwitchOffTop())
+    if (cfg->IsSkipProgramTop() || IsPasswordFocus() || ConsoleBlocked() || cfg->IsAutoSwitchOffTop()) {
+        m_backtrack.OnWindowOrClick();
         return no("a password, a console or an excluded program", false);
+    }
+    if (CheckBacktrackCommit(afterSpace)) return false;
     if (m_autoWord.backspace) return no("Backspace past the word or in what was switched in it");
     if (m_autoWord.undone) return no("fixed or switched back by hand in this word");
     CheckCurLay();
@@ -303,6 +306,14 @@ bool WorkerImplement::AutoSwitchLastWord(bool afterSpace, bool atSign) {
         if (decision.reason) {
             LOG_ANY(L"autoswitch: {}: no, {}", typed, LogPlain(std::wstring(decision.reason, decision.reason + strlen(decision.reason))));
             m_autoNo = { typed, decision.reason };
+        }
+        if (!atSign && !candidates.empty() && keys.size() >= 2 &&
+            !(m_autoSwitched.early && m_autoSwitched.ends == m_wordEnds)) {
+            std::vector<BacktrackLearner::ConversionCandidate> convs;
+            convs.reserve(candidates.size());
+            for (size_t i = 0; i < candidates.size(); ++i)
+                convs.push_back({ (BacktrackLearner::LayoutId)candidateHkls[i], candidates[i].langTag, candidates[i].converted });
+            m_backtrack.OnWordMissed(typed, (BacktrackLearner::LayoutId)lay, lang, std::move(convs), GetTickCount64());
         }
         if (!atSign && !(m_autoSwitched.early && m_autoSwitched.ends == m_wordEnds)) {
             m_lastAutoSwitch = 0;
@@ -404,6 +415,11 @@ bool WorkerImplement::AutoSwitchLastWord(bool afterSpace, bool atSign) {
     m_lastSwitchedTyped = AutoSwitch::Lower(AutoSwitch::Letters(typed).core);
     m_lastSwitchedEarly = false;
     RememberSwitch(typed, there);
+    const bool forcedLock = decision.isForced ||
+        !AutoSwitch::ForcedCoveredBy(typed, there, AutoSwitch::Lower(AutoSwitch::Letters(typed).core), forced).empty();
+    m_backtrack.OnAutoSwitch(typed, TailText(m_cycleList, wordBegin, wordEnd, other),
+                             (BacktrackLearner::LayoutId)lay, (BacktrackLearner::LayoutId)other,
+                             lang, candidates[decision.targetIndex].langTag, false, forcedLock, GetTickCount64());
     Journal("switched", from, to, decision.foreignNote ? decision.foreignNote : "");
     return true;
 }
@@ -560,6 +576,11 @@ void WorkerImplement::AutoSwitchEarly() {
     m_lastSwitchedTyped = AutoSwitch::Lower(AutoSwitch::Letters(typed).core);
     m_lastSwitchedEarly = true;
     RememberSwitch(typed, there);
+    const bool forcedLock = decision.isForced ||
+        !AutoSwitch::ForcedCoveredBy(typed, there, AutoSwitch::Lower(AutoSwitch::Letters(typed).core), forced).empty();
+    m_backtrack.OnAutoSwitch(typed, TailText(m_cycleList, wordBegin, total, other),
+                             (BacktrackLearner::LayoutId)lay, (BacktrackLearner::LayoutId)other,
+                             lang, candidates[decision.targetIndex].langTag, true, forcedLock, GetTickCount64());
     Journal("switched", from, to);
 }
 
@@ -720,7 +741,15 @@ std::wstring WorkerImplement::LearnableFix(const HandFix& fix) {
     if (word.size() < 2 || (part.inner && !AutoSwitch::HyphensKept(fix.typed, fix.fixed, part)) ||
         (std::ranges::any_of(fix.typed, digit) && !digitsLead))
         return {};
-    if (SpellCheck::CheckAnyCaseEvenCaps(typedCore, fix.lang) != SpellCheck::Result::NotWord) return {};
+    // Снятие барьера в LearnableFix (План 08): работает и без системных словарей Windows (WordStart fallback),
+    // пропускает ns/ult/tot/еру, но защищает частые короткие слова своего языка (the/and/for/дом).
+    if (!ShortWords::NotWord(typed, fix.lang)) {
+        if (typed.size() <= 3 && !ShortWords::TrustDictionary(fix.lang)) {
+            if (ShortWords::Frequent(typed, fix.lang)) return {};
+        } else {
+            if (WordStart::CheckWordEvenCaps(typedCore, fix.lang) != SpellCheck::Result::NotWord) return {};
+        }
+    }
     for (const auto& [was, became] : m_recentSwitches)
         if (!became.empty() && typed.starts_with(became) && word.starts_with(was)) return {};
     if (AutoSwitch::Excepted(fix.typed, fix.fixed, AutoSwitchExceptions()) ||
@@ -740,7 +769,7 @@ void WorkerImplement::HandFixDone(const HandFix& fix) {
         AutoSwitch::Lower(AutoSwitch::Letters(fix.typed).core) == prev.fixed;
     if (back && prev.counted)
         PostWord(WM_AutoSwitchUnlearnForce, prev.fixed);
-    const std::wstring learn = back ? std::wstring() : LearnableFix(fix);
+    const std::wstring learn = (back || !cfg->autoswitch_learn) ? std::wstring() : LearnableFix(fix);
     // Пароль - ни в счёт, ни в журнал. Спрашиваем поле (UI Automation) только когда есть что записать; исправление уже
     // напечатано - вопрос его не задерживает.
     if (learn.empty() && !cfg->autoswitch_journal) {
@@ -803,11 +832,25 @@ bool WorkerImplement::CountAutoSwitchUndo(AutoUndo* undo) {
         if (!s.empty() && s.back() == kUnfinished) s.pop_back();
         return s;
     };
-    std::wstring learn = last.word;
-    for (const auto& f : AutoSwitch::ForcedCoveredBy(bare(last.wordTyped), bare(last.wordThere), last.word, AutoSwitchForced()))
-        learn += L'\t' + f;
-    PostWord(WM_AutoSwitchLearn, learn);
-    m_lastUndo = { .word = last.word, .at = GetTickCount64() };
+    const auto forcedCovered = AutoSwitch::ForcedCoveredBy(bare(last.wordTyped), bare(last.wordThere), last.word, AutoSwitchForced());
+    const bool learnOn = conf_get_unsafe()->autoswitch_learn;
+    // Запрет автопереезда из "Переключать всегда" в "Не переключать" (форум, WinnyS, 28.12.2026):
+    // возвращаем текст и защищаем на 30 с (ByHandAfterOurs), но не шлём в autoswitch_undo / exceptions.
+    if (!forcedCovered.empty()) {
+        LOG_ANY(L"autoswitch: {} is in Always switch - switched back without moving to exceptions", last.word);
+        m_lastAutoSwitch = GetTickCount64();
+        m_lastSwitchedTyped = last.word;
+        m_lastSwitchedEarly = last.early;
+    } else if (learnOn) {
+        if (last.early && m_wordEnds == last.ends) {
+            // Чистая отмена DecideEarly (План 08): дождаться конца слова и выучить полное слово (lshift), а не префикс (lshi).
+            m_pendingEarlyUndo = { true, last.word, GetTickCount64(), m_wordEnds, 0 };
+        } else {
+            PostWord(WM_AutoSwitchLearn, last.word);
+            m_lastUndo = { .word = last.word, .at = GetTickCount64(), .len = last.word.size() };
+        }
+    }
+    m_backtrack.OnWindowOrClick();
     if (undo && span) {
         const bool headOnly = last.from == last.to && last.retro > 0;
         *undo = { .tail = keys, .retro = headOnly ? last.retro : 0, .all = !headOnly, .from = last.from, .to = last.to };
@@ -815,11 +858,86 @@ bool WorkerImplement::CountAutoSwitchUndo(AutoUndo* undo) {
     return true;
 }
 
+bool WorkerImplement::CheckBacktrackCommit(bool afterSpace) {
+    if (!m_backtrack.HasPendingUndo() && !m_backtrack.HasPendingMiss()) return false;
+    auto keys = afterSpace ? m_cycleList.LastWordKeys() : m_cycleList.TrailingWordKeys();
+    if (keys.empty()) return false;
+    CheckCurLay();
+    const HKL lay = CurLay();
+    std::wstring typed;
+    for (auto* key : keys) {
+        auto c = InputSender::KeyText(*key, lay, key->is_caps);
+        if (c.size() != 1) return false;
+        typed += c;
+    }
+    const auto res = m_backtrack.OnWordCommitted(typed, (BacktrackLearner::LayoutId)lay, GetTickCount64());
+    if (res.action == BacktrackLearner::Action::None) return false;
+    GETCONF;
+    if (res.action == BacktrackLearner::Action::BacktrackUndo) {
+        const bool coreProtected = AutoSwitch::IsProtectedCore(res.word, res.switchedCore, res.typedLang, res.targetLang);
+        if (!cfg->autoswitch_learn) {
+            LOG_ANY(L"autoswitch: backtrack undo {} -> {} (auto-learning off)", res.typed, res.word);
+            Journal("backtrack undo", res.typed, res.word, "auto-learning off");
+        } else if (res.wasForced) {
+            LOG_ANY(L"autoswitch: backtrack undo {} -> {} (protected: Always switch)", res.typed, res.word);
+            Journal("backtrack undo", res.typed, res.word, "protected: Always switch");
+        } else if (coreProtected) {
+            LOG_ANY(L"autoswitch: backtrack undo {} -> {} (protected core word)", res.typed, res.word);
+            Journal("backtrack undo", res.typed, res.word, "protected core word");
+        } else if (!IsPasswordUia()) {
+            LOG_ANY(L"autoswitch: backtrack undo {} -> {} (counted)", res.typed, res.word);
+            PostWord(WM_AutoSwitchLearn, res.word);
+            Journal("backtrack undo", res.typed, res.word, "counted");
+        }
+        return true; // не переключать перенабранное слово обратно
+    }
+    if (res.action == BacktrackLearner::Action::BacktrackFix) {
+        if (cfg->autoswitch_learn && !IsPasswordFocus() && !IsPasswordUia() && !ConsoleBlocked() && !cfg->IsAutoSwitchOffTop()) {
+            HandFix fix{ res.typed, res.word, res.typedLang, "backtrack", {} };
+            const std::wstring learn = LearnableFix(fix);
+            if (!learn.empty()) {
+                LOG_ANY(L"autoswitch: backtrack fix {} -> {} (counted)", res.typed, learn);
+                PostWord(WM_AutoSwitchLearnForce, learn);
+                Journal("backtrack fix", res.typed, res.word, "counted");
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 void WorkerImplement::AutoWordEnd() {
+    GETCONF;
+    // Завершить отложенную чистую отмену DecideEarly: отправить полное дописанное слово целиком.
+    if (m_pendingEarlyUndo.active) {
+        const auto pending = std::exchange(m_pendingEarlyUndo, {});
+        if (cfg->autoswitch_learn && GetTickCount64() - pending.at <= 15000) {
+            auto keys = m_cycleList.LastWordKeys();
+            if (keys.empty()) keys = m_cycleList.TrailingWordKeys();
+            CheckCurLay();
+            const HKL lay = CurLay();
+            std::wstring typed;
+            for (auto* key : keys) {
+                auto c = InputSender::KeyText(*key, lay, key->is_caps);
+                if (c.size() != 1) { typed.clear(); break; }
+                typed += c;
+            }
+            const std::wstring full = AutoSwitch::Lower(AutoSwitch::Letters(typed).core);
+            const std::wstring learnWord = (!full.empty() && full.starts_with(pending.prefix)) ? full : pending.prefix;
+            if (!learnWord.empty()) {
+                LOG_ANY(L"autoswitch: early undo learned full word {}", learnWord);
+                PostWord(WM_AutoSwitchLearn, learnWord);
+                m_lastUndo = { .word = learnWord, .at = GetTickCount64(), .len = learnWord.size() };
+            }
+        }
+    }
+    if (cfg->autoswitch && !cfg->IsSkipProgramTop() && !IsPasswordFocus() && !ConsoleBlocked() && !cfg->IsAutoSwitchOffTop()) {
+        CheckBacktrackCommit(true);
+    }
     m_wordEnds++;
     m_autoWord.backspace = m_autoWord.moved = m_autoWord.undone = m_autoWord.twoCapsUndone = false;
     m_autoWord.boundary = -1;
-    if (!conf_get_unsafe()->autoswitch) return;
+    if (!cfg->autoswitch) return;
     CheckCurLay();
     m_autoWord.lay = CurLay();
 }

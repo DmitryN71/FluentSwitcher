@@ -94,6 +94,24 @@ void WorkerImplement::ProcessKeyMsg(const Message_KeyType& keyData) {
                 m_autoWord.moved = true;
                 m_autoWord.boundary = -1;
             }
+            const ULONGLONG now = GetTickCount64();
+            m_backtrack.OnBackspace(now);
+            // Пункт 2.3: отменил автопереключение по Shift×2 и тут же стер слово Backspace-ом (<= 5 с) -
+            // значит это была опечатка, а не нужное слово: снять засчёт, чтобы опечатки не лезли в "Не переключать".
+            if (!m_lastUndo.word.empty() && !m_lastUndo.unlearned && !m_lastUndo.typedAfter &&
+                now - m_lastUndo.at <= 5000) {
+                m_lastUndo.backspaces++;
+                const size_t threshold = (std::max<size_t>)(2, m_lastUndo.len > 0 ? m_lastUndo.len - 1 : 2);
+                if (m_lastUndo.backspaces >= threshold) {
+                    m_lastUndo.unlearned = true;
+                    LOG_ANY(L"autoswitch: undo of {} cancelled (erased by Backspace)", m_lastUndo.word);
+                    PostWord(WM_AutoSwitchUnlearn, m_lastUndo.word);
+                }
+            }
+            if (m_pendingEarlyUndo.active) {
+                m_pendingEarlyUndo.backspaces++;
+                if (m_pendingEarlyUndo.backspaces >= 2) m_pendingEarlyUndo = {};
+            }
             m_cleanSingleKey = false;
             m_cycleList.DeleteLastSymbol();
             break;
@@ -106,6 +124,8 @@ void WorkerImplement::ProcessKeyMsg(const Message_KeyType& keyData) {
             // if (keyData.is_caps) is_shift = !is_shift;
 
             m_cycleList.AddKeyToList(key, topWndInfo2.lay);
+            if (!m_lastUndo.word.empty() && key.type != KEYTYPE_SPACE)
+                m_lastUndo.typedAfter = true;
             m_cleanSingleKey = m_cycleList.Size() == 1 &&
                 Utils::is_in(key.type, KEYTYPE_LETTER, KEYTYPE_LETTER_OR_CUSTOM) &&
                 !cur_hotkey.HasMod(VK_CONTROL) && !cur_hotkey.HasMod(VK_MENU) && !cur_hotkey.HasMod(VKE_WIN);
@@ -219,6 +239,9 @@ void WorkerImplement::ChangeForeground(HWND hwnd) {
     m_autoSwitched = {};
     m_lastSwitchTotal = SIZE_MAX;
     m_twoCaps = {};
+    m_backtrack.OnWindowOrClick();
+    m_pendingEarlyUndo = {};
+    m_lastUndo = {};
     FocusCache().el.Release();
     DWORD procId = 0;
     DWORD threadid = GetWindowThreadProcessId(hwnd, &procId);

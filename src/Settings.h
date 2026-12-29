@@ -220,6 +220,8 @@ public:
 	// Не ждать конца слова: переключать с четвёртой буквы (AutoSwitch::DecideEarly), если так не начинается ни одно
 	// слово своего языка, а в другой раскладке - начинается.
 	bool autoswitch_early = true;
+	// Автообучение списков "Не переключать" и "Переключать всегда" (отмены, ручные исправления, BacktrackLearner).
+	bool autoswitch_learn = true;
 	std::vector<std::string> autoswitch_exceptions;
 	std::map<std::string, int> autoswitch_undo;
 	// Переключать всегда (в нужном виде): слова, которые словарь не знает или знает в другом языке ("еру" - the), и

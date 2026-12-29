@@ -51,21 +51,40 @@ void StartGui(std::function<void()> onExit = {}) {
 		std::vector<std::pair<std::string, bool>> forced;
 	};
 	std::map<std::string, Learned> lastLearned; // по имени списка: слово, которое только что ушло туда (uncount)
+	std::unordered_map<std::string, uint64_t> countLastSeen;
+	uint64_t countSeq = 0;
 	auto countToList = [&](std::map<std::string, int>& counts, std::vector<std::string>& list, const char* name,
 	                       const std::wstring& word, const char* title, const char* text, const char* warnTitle = nullptr,
 	                       const char* warnText = nullptr) {
 		const std::string utf8 = StrUtils::Convert(word);
+		const std::string seenKey = std::string(name) + '\t' + utf8;
+		countLastSeen[seenKey] = ++countSeq;
 		if (const int count = ++counts[utf8]; count < 3) {
 			if (count == 2 && warnTitle)
 				trayIcon.Notify(StrUtils::Convert(std::vformat(LOC(warnTitle), std::make_format_args(utf8))),
 				                StrUtils::Convert(std::string(LOC(warnText))), [] { show_main_wind(); });
-			// Не больше 300 слов в счёте: слова, вернутые или исправленные раз-другой, иначе копились бы в файле настроек
-			// навсегда (ревью 11.10.2026; было только у исправлений вручную). Это слово остаётся.
-			if (counts.size() > 300)
-				std::erase_if(counts, [&](const auto& c) { return c.second < 2 && c.first != utf8; });
+			// Не больше 300 слов в счёте: при переполнении удаляем только 50 самых старых записей с count == 1 (LRU),
+			// не стирая свежие кандидаты.
+			if (counts.size() > 300) {
+				std::vector<std::pair<uint64_t, std::string>> singles;
+				singles.reserve(counts.size());
+				for (const auto& [k, v] : counts) {
+					if (v < 2 && k != utf8) {
+						const auto it = countLastSeen.find(std::string(name) + '\t' + k);
+						singles.emplace_back(it != countLastSeen.end() ? it->second : 0, k);
+					}
+				}
+				std::sort(singles.begin(), singles.end());
+				const size_t drop = (std::min<size_t>)(50, singles.size());
+				for (size_t i = 0; i < drop; ++i) {
+					counts.erase(singles[i].second);
+					countLastSeen.erase(std::string(name) + '\t' + singles[i].second);
+				}
+			}
 			return false;
 		}
 		counts.erase(utf8);
+		countLastSeen.erase(seenKey);
 		lastLearned[name] = { utf8, GetTickCount64() };
 		if (std::ranges::find(list, utf8) == list.end()) list.push_back(utf8);
 		auto& learned = conf_gui()->learned[name];

@@ -46,6 +46,9 @@ EndDecision DecideEndOfWord(const std::wstring& typed, const std::wstring& typed
 		return ctx.disableTypoGuard ? std::vector<std::wstring>{} : dict.Suggest(w, typedLang);
 	};
 
+	const bool shiftedSpace = !ctx.prevTypedSameLayout.empty() &&
+		ShiftedSpaceTypo(ctx.prevTypedSameLayout, typed, typedLang, spellTyped);
+
 	for (size_t idx = 0; idx < candidates.size(); ++idx) {
 		const auto& cand = candidates[idx];
 		const std::wstring& otherLang = cand.langTag;
@@ -79,10 +82,14 @@ EndDecision DecideEndOfWord(const std::wstring& typed, const std::wstring& typed
 			}
 		}
 
+		const bool userForced = Forced(typed, there, forced);
+		if (shiftedSpace && !userForced) {
+			out.reason = "shifted space typo";
+			continue;
+		}
 		const bool address = Address(typed, there) &&
 			(std::any_of(typed.begin(), typed.end(), iswdigit) || spellTyped(typed) != SpellCheck::Result::Word);
 		const bool known = !address && KnownShort(typed, there, typedLang, otherLang, spellTypedEC);
-		const bool userForced = Forced(typed, there, forced);
 		const bool ruleExcept = RuleExcepted(typed, there);
 		const bool force = (userForced || ((address || known) && !ruleExcept)) && !Excepted(typed, there, exceptions);
 
@@ -242,6 +249,10 @@ MidDecision DecideMidWord(const std::wstring& typed, const std::wstring& typedLa
 	auto spellTyped = [&](const std::wstring& w) { return dict.Check(w, typedLang); };
 	auto spellTypedEC = [&](const std::wstring& w) { return dict.CheckEvenCaps(w, typedLang); };
 
+	const bool shiftedSpace = !ctx.prevTypedSameLayout.empty() &&
+		ShiftedSpaceEarly(ctx.prevTypedSameLayout, typed, typedLang, spellTyped,
+		                  [&](const std::wstring& w) { return dict.TypedWordStart(w, typedLang); });
+
 	bool later = false;
 	const char* lastWhy = "nothing to switch to";
 
@@ -268,6 +279,12 @@ MidDecision DecideMidWord(const std::wstring& typed, const std::wstring& typedLa
 
 		const bool forcedWhole = Forced(typed, there, forced) && !Excepted(typed, there, exceptions) &&
 			!ExceptionAhead(typed, there, exceptions) && !dict.TypedWordStartEvenCaps(Letters(typed).core, typedLang);
+
+		if (shiftedSpace && !forcedWhole) {
+			later = true;
+			lastWhy = "shifted space typo";
+			continue;
+		}
 
 		const bool shortWhole = !forcedWhole && ctx.earlyEnabled &&
 			(KnownShortEarly(typed, there, typedLang, otherLang, ctx.earlyMinLetters, exceptions, spellTypedEC) ||

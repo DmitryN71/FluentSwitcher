@@ -42,6 +42,7 @@
 
 #include <algorithm>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace AutoSwitch {
@@ -1622,6 +1623,122 @@ inline size_t RetroCount(const std::vector<RetroWord>& words, const std::wstring
 		count = i + 1;
 	}
 	return count;
+}
+
+// ----- Опечатка «сдвинутый пробел» (форум, notAlx & Дмитрий, 29.12.2026) -----
+// Пробел нажат на 1 букву раньше ("ест ьу" -> "есть у", "очен ьего" -> "очень его", "т ыне" -> "ты не", "thi sis" ->
+// "this is") или на 1 букву позже ("неб ыло" -> "не было", "под елу" -> "по делу", "онт ут" -> "он тут"): предыдущее
+// слово набрано в той же раскладке без знака на конце, а перенос одной буквы через пробел дает два валидных слова
+// своего языка. Не переключать такое слово (и не засорять автообучение опечатками).
+inline bool ShiftedSpaceOwnWord(const std::wstring& w, const std::wstring& lang, auto&& spellTyped) {
+	if (w.empty()) return false;
+	const std::wstring l = Lower(w);
+	if (l.size() == 1) {
+		if (ShortWords::Is(lang, L"en")) return l == L"a" || w == L"I";
+		return ShortWords::OneLetter(l, lang);
+	}
+	if (ShortWords::NotWord(l, lang)) return false;
+	if (l.size() <= 3) {
+		if (!ShortWords::TrustDictionary(lang)) return ShortWords::Frequent(l, lang);
+		return ShortWords::Frequent(l, lang) || spellTyped(w) == SpellCheck::Result::Word;
+	}
+	return spellTyped(w) == SpellCheck::Result::Word;
+}
+
+inline bool ShiftedSpaceTypo(const std::wstring& prevTyped, const std::wstring& currTyped, const std::wstring& typedLang,
+                             auto&& spellTyped) {
+	if (prevTyped.empty() || currTyped.empty()) return false;
+	for (wchar_t c : prevTyped)
+		if (iswdigit(c)) return false;
+	for (wchar_t c : currTyped)
+		if (iswdigit(c)) return false;
+	const Part pt = Letters(prevTyped), ct = Letters(currTyped);
+	if (pt.core.empty() || ct.core.empty() || pt.inner || ct.inner) return false;
+	// Между словами не было знаков препинания (только пробел).
+	if (pt.end != prevTyped.size() || ct.begin != 0) return false;
+	const auto script = TwoCaps::ScriptOf(pt.core[0]);
+	if (script == TwoCaps::Script::Other || TwoCaps::ScriptOf(ct.core[0]) != script) return false;
+	// Сдвиг влево: пробел нажат раньше ("ест ьу" -> "есть" + "у").
+	if (ct.core.size() >= 2) {
+		const std::wstring prev2 = pt.core + ct.core[0];
+		const std::wstring curr2 = ct.core.substr(1);
+		if (ShiftedSpaceOwnWord(prev2, typedLang, spellTyped) && ShiftedSpaceOwnWord(curr2, typedLang, spellTyped))
+			return true;
+	}
+	// Сдвиг вправо: пробел нажат позже ("неб ыло" -> "не" + "было", "под елу" -> "по" + "делу").
+	// Требуем >= 2 букв в текущем слове (curr2 >= 3): иначе однобуквенное "г" после "ин" ("by u" в русской раскладке)
+	// распадалось бы на "и" + "нг" и ломало переключение "ин г" -> "by u".
+	if (pt.core.size() >= 2 && ct.core.size() >= 2) {
+		const std::wstring prev2 = pt.core.substr(0, pt.core.size() - 1);
+		const std::wstring curr2 = pt.core.back() + ct.core;
+		if (ShiftedSpaceOwnWord(prev2, typedLang, spellTyped) && ShiftedSpaceOwnWord(curr2, typedLang, spellTyped))
+			return true;
+	}
+	return false;
+}
+
+// То же посреди слова (DecideMidWord): "очен ьеще", "ест ьмен", "под ел..." - ждать конца слова, не переключать рано.
+inline bool ShiftedSpaceEarly(const std::wstring& prevTyped, const std::wstring& currTyped, const std::wstring& typedLang,
+                              auto&& spellTyped, auto&& typedWordStart) {
+	if (prevTyped.empty() || currTyped.size() < 2) return false;
+	const Part pt = Letters(prevTyped), ct = Letters(currTyped);
+	if (pt.core.empty() || ct.core.empty() || pt.inner || ct.inner) return false;
+	if (pt.end != prevTyped.size() || ct.begin != 0) return false;
+	const auto script = TwoCaps::ScriptOf(pt.core[0]);
+	if (script == TwoCaps::Script::Other || TwoCaps::ScriptOf(ct.core[0]) != script) return false;
+	if (ct.core.size() >= 2) {
+		const std::wstring prev2 = pt.core + ct.core[0];
+		const std::wstring curr2 = ct.core.substr(1);
+		if (ShiftedSpaceOwnWord(prev2, typedLang, spellTyped) &&
+		    (ShiftedSpaceOwnWord(curr2, typedLang, spellTyped) || (curr2.size() >= 2 && typedWordStart(curr2))))
+			return true;
+	}
+	if (pt.core.size() >= 2) {
+		const std::wstring prev2 = pt.core.substr(0, pt.core.size() - 1);
+		const std::wstring curr2 = pt.core.back() + ct.core;
+		if (ShiftedSpaceOwnWord(prev2, typedLang, spellTyped) &&
+		    (ShiftedSpaceOwnWord(curr2, typedLang, spellTyped) || typedWordStart(curr2)))
+			return true;
+	}
+	return false;
+}
+
+// ----- Защита «неубиваемого ядра» языка (План 08, как в Caramba Switcher) -----
+// Случайный откат базового слова через Backspace ("ghbdtn -> привет", "ершы -> this") защищает его на 30 с
+// (ByHandAfterOurs), но не может автоматически загнать его в "Не переключать".
+inline bool IsEnglishCoreWord(const std::wstring& lower) {
+	static const std::unordered_set<std::wstring> kCoreEn = {
+		L"this", L"that", L"with", L"from", L"have", L"will", L"your", L"they", L"them", L"then", L"than",
+		L"what", L"when", L"where", L"which", L"while", L"about", L"there", L"their", L"these", L"those",
+		L"would", L"could", L"should", L"other", L"after", L"first", L"also", L"into", L"only", L"over",
+		L"just", L"like", L"time", L"very", L"some", L"more", L"most", L"make", L"made", L"know", L"take",
+		L"come", L"good", L"well", L"work", L"back", L"even", L"want", L"give", L"most", L"here", L"need",
+		L"hello", L"world", L"please", L"thanks", L"thank", L"sorry", L"right", L"think", L"really", L"still",
+		L"never", L"always", L"before", L"because", L"between", L"through", L"without", L"around", L"every",
+		L"people", L"thing", L"things", L"going", L"being", L"doing", L"using", L"found", L"check", L"file",
+		L"files", L"code", L"test", L"build", L"start", L"close", L"open", L"save", L"edit", L"update", L"version",
+	};
+	return kCoreEn.contains(lower);
+}
+
+inline bool IsProtectedCore(const std::wstring& typedCore, const std::wstring& thereCore,
+                            const std::wstring& typedLang, const std::wstring& thereLang) {
+	const std::wstring tl = Lower(Letters(typedCore).core);
+	const std::wstring al = Lower(Letters(thereCore).core);
+	if (tl.empty() || al.empty()) return false;
+	const bool thereIsCore =
+		(al.size() == 1 && ShortWords::OneLetter(al, thereLang)) ||
+		(al.size() <= 3 && ShortWords::Band(al, thereLang) >= 2) ||
+		WordStart::IsOften(al, thereLang) ||
+		(ShortWords::Is(thereLang, L"en") && IsEnglishCoreWord(al));
+	if (!thereIsCore) return false;
+	// Если набранное само является словом или частым коротким словом своего языка – не блокируем откат.
+	if (tl.size() == 1 && ShortWords::OneLetter(tl, typedLang)) return false;
+	if (tl.size() <= 3 && ShortWords::Frequent(tl, typedLang)) return false;
+	if (tl.size() >= 4 && !ShortWords::NotWord(tl, typedLang) &&
+	    WordStart::CheckWord(tl, typedLang) == SpellCheck::Result::Word)
+		return false;
+	return true;
 }
 
 }

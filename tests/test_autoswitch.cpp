@@ -269,7 +269,8 @@ static Simulated Simulate(const std::vector<std::wstring>& tokens, HKL start, bo
 						AutoSwitch::InShortList(low.substr(0, 2), Lang(other), false);
 					if (!short3 && !short2h) continue;
 				}
-				const auto v = EarlyDecision(typedPart, cur, AutoSwitch::kEarlyMin, {});
+				const std::wstring prevSame = (!shown.empty() && shown.back().lay == cur) ? shown.back().Text(cur) : std::wstring();
+				const auto v = EarlyDecision(typedPart, cur, AutoSwitch::kEarlyMin, {}, nullptr, prevSame);
 				if (v.what == AutoSwitch::Early::Never) {
 					earlyDone = true;
 					continue;
@@ -1364,6 +1365,13 @@ int main(int argc, char** argv) {
 	sentence(L"B& b = x;", false);
 	sentence(L"C$ 100", false);
 	sentence(L"Use `go to` settings", false);
+	// Shifted-space typos (notAlx, 29.12.2026): must NOT switch "ьу" -> "me", "ьего" -> "mtuj", "ыло" -> "skj".
+	sentence(L"ест ьу меня", false);
+	sentence(L"быт ьу него", false);
+	sentence(L"очен ьего жду", false);
+	sentence(L"т ыне прав", false);
+	sentence(L"неб ыло времени", false);
+	sentence(L"под елу сказал", false);
 	} // end !g_disableForTests
 
 	// Whole texts.

@@ -9,6 +9,7 @@
 #include "AnalyzeTyped.h"
 #include "CClipWorker.h"
 #include "CMainWorker.h"
+#include "BacktrackLearner.h"
 
 class WorkerImplement {
     enum {
@@ -126,6 +127,8 @@ class WorkerImplement {
                 const bool ours = root == m_ourSwitchRoot && GetTickCount64() - m_ourSwitchAt <= 1000;
                 const bool otherWindow = m_layWindow && root != m_layWindow && !ours;
                 m_layWindow = root;
+                if (!ours && !otherWindow)
+                    m_backtrack.OnLayoutChange((BacktrackLearner::LayoutId)topWndInfo2.lay, GetTickCount64());
                 new_layout_request(topWndInfo2.lay, otherWindow);
             }
         }
@@ -235,10 +238,24 @@ class WorkerImplement {
         HKL from = 0, to = 0; // раскладка до переключения и после
     };
     bool CountAutoSwitchUndo(AutoUndo* undo = nullptr);
+    bool CheckBacktrackCommit(bool afterSpace);
     struct {
         std::wstring word; // как в m_autoSwitched.word
         ULONGLONG at = 0;
+        size_t len = 0;
+        size_t backspaces = 0;
+        bool typedAfter = false; // печатали новые буквы после отмены: Backspace уже про другое слово
+        bool unlearned = false;  // уже сняли засчёт после стирания Backspace-ом (пункт 2.3)
     } m_lastUndo; // последняя отмена автопереключения: исправили снова сразу после неё - не в счёт (TakeHandFix)
+    // Чистая отмена DecideEarly: ждём конца слова, чтобы в "Не переключать" попало полное слово (lshift), а не префикс (lshi).
+    struct {
+        bool active = false;
+        std::wstring prefix;
+        ULONGLONG at = 0;
+        unsigned ends = 0;
+        size_t backspaces = 0;
+    } m_pendingEarlyUndo;
+    BacktrackLearner m_backtrack;
     // Перевести набранное с клавиши begin до конца в раскладку to (стереть, переключить, напечатать). wordEnded - слово
     // кончилось: отметка "исправлено", дальше - новое слово.
     // false - нечего или бросили посреди (щелчок): не переключено.
@@ -284,6 +301,8 @@ class WorkerImplement {
         m_autoWord.backspace = m_autoWord.undone = m_autoWord.twoCapsUndone = false;
         if (m_autoSwitched.early) m_autoSwitched = {}; // слово, переключённое посреди, осталось позади
         m_lastSwitchTotal = SIZE_MAX; // и Backspace здесь стирает не его
+        m_backtrack.OnWindowOrClick();
+        m_pendingEarlyUndo = {};
     }
     // Граница слова (пробел, Enter, Tab): приметы слова сначала, раскладка - как сейчас.
     void AutoWordEnd();

@@ -2,6 +2,7 @@
 // флажок у текстового курсора и проверка обновлений (Update.h). Окно настроек - этот же exe с --settings, своим процессом (settings/).
 
 #include "globals.h"
+#include "AutoSwitch.h"
 #include "KeyHold.h"
 #include "TwoCaps.h"
 #include "TrayIcon.h"
@@ -549,6 +550,90 @@ void StartGui(std::function<void()> onExit = {}) {
 			if (msg == WM_JournalLine) {
 				std::unique_ptr<std::string> line(reinterpret_cast<std::string*>(lParam));
 				WriteJournalLine(*line);
+				return 0;
+			}
+
+			if (msg == WM_LastWordStatus) {
+				std::unique_ptr<LastWordStatus> st(reinterpret_cast<LastWordStatus*>(lParam));
+				trayIcon.SetLastWord(*st);
+				return 0;
+			}
+
+			if (msg == WM_AddToNeverSwitch || msg == WM_AddToAlwaysSwitch) {
+				std::unique_ptr<std::wstring> payload(reinterpret_cast<std::wstring*>(lParam));
+				std::vector<std::wstring> parts;
+				StrUtils::Split2(*payload, parts, L"\t");
+				if (parts.empty() || parts[0].empty()) return 0;
+				const bool always = (msg == WM_AddToAlwaysSwitch);
+				const char* targetName = always ? "autoswitch_force" : "autoswitch_exceptions";
+				const char* otherName = always ? "autoswitch_exceptions" : "autoswitch_force";
+				auto& targetList = always ? conf_gui()->autoswitch_force : conf_gui()->autoswitch_exceptions;
+				auto& otherList = always ? conf_gui()->autoswitch_exceptions : conf_gui()->autoswitch_force;
+				const std::wstring& word = parts[0];
+				const std::string utf8 = StrUtils::Convert(word);
+
+				auto hasAnyForm = [&](const std::vector<std::string>& list, bool checkAllForms) {
+					for (const auto& entry : list) {
+						const std::wstring low = AutoSwitch::Lower(StrUtils::Convert(entry));
+						if (low == AutoSwitch::Lower(word)) return true;
+						if (checkAllForms) {
+							for (size_t i = 1; i < parts.size(); ++i)
+								if (low == AutoSwitch::Lower(parts[i])) return true;
+						}
+					}
+					return false;
+				};
+				if (hasAnyForm(targetList, !always)) {
+					trayIcon.Notify(
+						StrUtils::Convert(std::vformat(
+							LOC(always ? "\"{}\" is already in \"Always switch\"" : "\"{}\" is already in \"Never switch\""),
+							std::make_format_args(utf8))),
+						StrUtils::Convert(std::string(LOC(
+							always ? "It is in \"Always switch\" of the layout auto switch: Settings, Auto switch"
+							       : "It is in the exceptions of the layout auto switch: Settings, Auto switch"))),
+						[] { show_main_wind(); });
+					return 0;
+				}
+
+				targetList.push_back(utf8);
+				std::erase(conf_gui()->learned[targetName], utf8);
+				for (const auto& f : parts) {
+					const std::string fu = StrUtils::Convert(AutoSwitch::Lower(AutoSwitch::Letters(f).core));
+					if (!fu.empty()) {
+						conf_gui()->autoswitch_undo.erase(fu);
+						conf_gui()->autoswitch_fix.erase(fu);
+					}
+				}
+				std::vector<ListWord> changed{ { targetName, word } };
+				// Одно слово - один список: убрать конфликтующие записи из противоположного списка.
+				std::vector<std::string> dropOther;
+				for (const auto& o : otherList) {
+					const std::wstring ow = StrUtils::Convert(o);
+					bool conflict = false;
+					for (const auto& form : parts) {
+						if (always ? AutoSwitch::Covers(ow, word, form) : AutoSwitch::Covers(word, ow, form)) {
+							conflict = true;
+							break;
+						}
+					}
+					if (!conflict && AutoSwitch::Lower(ow) == AutoSwitch::Lower(word)) conflict = true;
+					if (conflict) dropOther.push_back(o);
+				}
+				for (const auto& o : dropOther) {
+					std::erase(otherList, o);
+					std::erase(conf_gui()->learned[otherName], o);
+					changed.push_back({ otherName, StrUtils::Convert(o) });
+					LOG_ANY("autoswitch: {} removed from {} by hotkey", o, otherName);
+				}
+				saveWords(changed);
+				trayIcon.Notify(
+					StrUtils::Convert(std::vformat(
+						LOC(always ? "\"{}\" added to \"Always switch\"" : "\"{}\" added to \"Never switch\""),
+						std::make_format_args(utf8))),
+					StrUtils::Convert(std::string(LOC(
+						always ? "It is in \"Always switch\" of the layout auto switch: Settings, Auto switch"
+						       : "It is in the exceptions of the layout auto switch: Settings, Auto switch"))),
+					[] { show_main_wind(); });
 				return 0;
 			}
 

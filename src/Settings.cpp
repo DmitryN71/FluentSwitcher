@@ -140,7 +140,10 @@ namespace nlohmann {
 		useBritishFlag, \
 		retype_keys, \
 		work_in_remote, \
+		work_in_remote_manual, \
+		work_in_remote_autoswitch, \
 		settings_window, \
+		ui_wordlist_sort, \
 		enabled, \
 		capslock_off, \
 		retype_delay_ms, \
@@ -205,6 +208,13 @@ namespace cfg_details {
 
 			cfg.NormalizePaths();
 			cfg.NormalizeFlags(data.contains("caret_flag_set"));
+
+			// Миграция старого work_in_remote -> work_in_remote_manual + work_in_remote_autoswitch (1.7.0).
+			if (!data.contains("work_in_remote_manual") && data.contains("work_in_remote"))
+				cfg.work_in_remote_manual = cfg.work_in_remote;
+			if (!data.contains("work_in_remote_autoswitch") && data.contains("work_in_remote"))
+				cfg.work_in_remote_autoswitch = cfg.work_in_remote;
+			cfg.work_in_remote = cfg.work_in_remote_manual || cfg.work_in_remote_autoswitch;
 
 			if (cfg.force_DbgMode && applyLogLevel) {
 				SetLogLevel_print_info(LOG_LEVEL_3);

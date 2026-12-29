@@ -202,6 +202,9 @@ class WorkerImplement {
     // Журнал автопереключения (log\autoswitch.log, если включён): what - что случилось, from -> to; note - в скобках
     // после (почему не переключилось само).
     static void Journal(const char* what, const std::wstring& from, const std::wstring& to, const std::string& note = {});
+    static void PostLastWord(const std::wstring& typed, const std::wstring& there, const std::string& reason, bool switched);
+    // Хоткеи hk_AddToNeverSwitch / hk_AddToAlwaysSwitch (План 10): добавить выделенное или последнее слово в список.
+    void AddWordToListByHotkey(bool always, const std::wstring& selectedText = {});
     // "Исправить последнее слово" вручную - слово, которое автопереключение не поймало: в журнал и в счёт "Переключать
     // всегда". TakeHandFix - что исправляют (до перепечатки: потом клавиши уже в другой раскладке), HandFixDone - счёт
     // и журнал после неё (проверка пароля через UI Automation не задерживает исправление).

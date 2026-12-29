@@ -389,7 +389,11 @@ void SettingsFrame::TakeLearnedNow()
     MergeEngineLearned(m_saved, read, now);
     MergeEngineLearned(m_edit, read, now);
     if (m_autoswitchToggle)
+    {
         m_autoswitchToggle->SetOn(m_edit.GetBool("autoswitch", false));
+        if (m_refreshAutoSwitchDim)
+            m_refreshAutoSwitchDim();
+    }
     RefillWordLists();
 }
 

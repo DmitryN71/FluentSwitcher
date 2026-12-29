@@ -65,8 +65,9 @@ namespace SettingsIpc {
 		LOG_ANY("report: FluentSwitcher {}, Windows 11 or later {}, elevated {}, can elevate {}, admin mode {}, enabled {}",
 			GET_SW_VERSION(), IsWindows11OrGreater(), Utils::IsSelfElevated(), CanElevateSelf(), cfg->isMonitorAdmin,
 			g_enabled.IsEnabled());
-		LOG_ANY("report: autoswitch {}, early {}, two caps {}, caret flag {}, work in remote {}", cfg->autoswitch,
-			cfg->autoswitch_early, cfg->two_caps, cfg->caret_flag, cfg->work_in_remote);
+		LOG_ANY("report: autoswitch {}, early {}, learn {}, two caps {}, caret flag {}, work in remote manual/auto {}/{}",
+			cfg->autoswitch, cfg->autoswitch_early, cfg->autoswitch_learn, cfg->two_caps, cfg->caret_flag,
+			cfg->work_in_remote_manual, cfg->work_in_remote_autoswitch);
 		for (const auto& l : cfg->layouts_info.info) {
 			LOG_ANY(L"report: layout {:x} {} enabled {} Windows hotkey {}", (ULONGLONG)l.layout,
 				LogPlain(Utils::GetNameForHKL_simple(l.layout)), l.enabled, LogPlain(StrUtils::Convert(LogHotKey(l.win_hotkey).s)));

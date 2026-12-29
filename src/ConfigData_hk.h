@@ -17,6 +17,8 @@ enum HotKeyType : uint32_t {
 	hk_RevertLine, // текст от начала строки до курсора: Shift+Home, дальше как выделенный
 	hk_ToggleAutoswitch, // автопереключение вкл./выкл. (форум, 09.10.2026, AlexPORTrb); по умолчанию - без сочетания
 	hk_TranslitSelected, // выделенное транслитом (Translit.h; форум, xvii, 12.10.2026); по умолчанию - без сочетания
+	hk_AddToNeverSwitch, // добавить слово в "Не переключать"; по умолчанию - без сочетания
+	hk_AddToAlwaysSwitch, // добавить слово в "Переключать всегда"; по умолчанию - без сочетания
 
 	hk_hotkeys_end,
 
@@ -102,6 +104,8 @@ inline const char* GetGuiTextForHk(HotKeyType hk) {
 	case hk_RevertLine: return LOC("Change layout from the start of the line");
 	case hk_ToggleAutoswitch: return LOC("Enable/Disable auto switch");
 	case hk_TranslitSelected: return LOC("Selected text in transliteration");
+	case hk_AddToNeverSwitch: return LOC("Add word to Never switch");
+	case hk_AddToAlwaysSwitch: return LOC("Add word to Always switch");
 	}
 	return "Error";
 }

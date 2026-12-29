@@ -38,6 +38,8 @@ public:
 		add(hk_RevertLine);
 		add(hk_ToggleAutoswitch);
 		add(hk_TranslitSelected);
+		add(hk_AddToNeverSwitch);
+		add(hk_AddToAlwaysSwitch);
     }
 
     std::set <std::wstring> disableInPrograms;
@@ -126,8 +128,10 @@ public:
         return true;
     }
     // Программа впереди - из disableInPrograms или окно удалённого рабочего стола, виртуальной машины (RemoteDesktop.h),
-    // если там не работаем (work_in_remote).
-    bool IsSkipProgramTop() const {
+    // если там не работаем (work_in_remote_manual для ручных сочетаний, work_in_remote_autoswitch для автопереключения).
+    bool WorkInRemoteAny() const { return work_in_remote_manual || work_in_remote_autoswitch; }
+
+    bool IsSkipProgramTop(bool forAutoswitch = false) const {
 
         const auto& col = disableInPrograms;
 
@@ -141,8 +145,10 @@ public:
             return false;
         }
 
-        if (!work_in_remote && RemoteDesktop::IsClient(name)) {
-            LOG_ANY(L"Skip process {}: a remote desktop or a virtual machine (work_in_remote off)", LogPlain(name));
+        const bool remoteAllowed = forAutoswitch ? work_in_remote_autoswitch : work_in_remote_manual;
+        if (!remoteAllowed && RemoteDesktop::IsClient(name)) {
+            LOG_ANY(L"Skip process {}: a remote desktop or a virtual machine ({} off)", LogPlain(name),
+                    forAutoswitch ? L"work_in_remote_autoswitch" : L"work_in_remote_manual");
             return true;
         }
 
@@ -243,10 +249,16 @@ public:
 	// 06.10.2026: слово исправляли обе копии). С 06.10 по 09.10.2026 молчали всегда - форум (Ivan_Strelec): работать
 	// по удалённым подключениям, как обычно.
 	bool work_in_remote = true;
+	// Раздельное управление работой в окнах RDP / ВМ (План 10, 1.7.0):
+	// ручные сочетания/исправления и автопереключение настраиваются независимо; старые конфиги мигрируют из work_in_remote.
+	bool work_in_remote_manual = true;
+	bool work_in_remote_autoswitch = true;
 	// Место и размер окна настроек и раздел, на котором его закрыли ("left,top,right,bottom,maximized,section" -
 	// settings/src/pages.cpp, RestorePlacement). Движок его только хранит: без поля в ProgramConfig его запись файла
 	// стирала бы его.
 	string settings_window;
+	// Порядок сортировки списков слов в окне настроек ("never=1;always=1;caps=1;programs=1" - wordlist.cpp).
+	string ui_wordlist_sort;
 	// FluentSwitcher выключили (Win+F8, меню у значка, окно настроек) - после перезапуска он остаётся выключенным (форум,
 	// gutasiho, 10.10.2026). Пишет движок, когда его включают или выключают (gui2/main.cpp, WM_EnabledChanged); окно
 	// настроек берёт это поле из файла как есть (TakeEngineLearned).

@@ -20,13 +20,6 @@ void SettingsFrame::BuildIndicators()
                         return shown = new ToggleSwitch(card, m_edit.GetBool("tray_icon", true) &&
                                                                   m_edit.GetString("flagsSet", "") != "Nothing");
                     });
-    shown->onChange = [this, shown] {
-        m_edit.SetBool("tray_icon", shown->IsOn());
-        if (m_edit.GetString("flagsSet", "") == "Nothing") // hidden the old way (before 1.5.0): the flags again
-            m_edit.SetString("flagsSet", "Flagpack");
-        Changed();
-        PaleBadgeColors();
-    };
     FluentChoice* look = static_cast<FluentChoice*>(
         FlagLook(T("Вид значка"), T("Флаг раскладки, её буквы или значок FluentSwitcher"), "flagsSet", true));
     look->onChange = [this, save = look->onChange] {
@@ -42,14 +35,28 @@ void SettingsFrame::BuildIndicators()
         const int i = clickValues.Index(m_edit.GetString(key, byDefault));
         return i == wxNOT_FOUND ? clickValues.Index(byDefault) : i;
     };
-    Choice(T("Клик по значку"),
+    wxWindow* trayClick = Choice(T("Клик по значку"),
            T("«Следующая раскладка» – у окна, где вы печатали, и курсор остаётся там. Если назначен и двойной "
              "клик, одиночный срабатывает чуть позже: ждёт, не будет ли второго"),
            clickNames, clickIndex("tray_click", ""),
            [this, clickValues](int i) { m_edit.SetString("tray_click", clickValues[i]); });
-    Choice(T("Двойной клик по значку"), T("Правый клик всегда открывает меню"), clickNames,
+    wxWindow* trayDoubleClick = Choice(T("Двойной клик по значку"), T("Правый клик всегда открывает меню"), clickNames,
            clickIndex("tray_double_click", "settings"),
            [this, clickValues](int i) { m_edit.SetString("tray_double_click", clickValues[i]); });
+    const std::vector<wxWindow*> trayRows = { look, trayClick, trayDoubleClick };
+    auto paleTray = [shown, trayRows] {
+        for (wxWindow* row : trayRows)
+            EnableSettingsCard(row->GetParent(), shown->IsOn());
+    };
+    shown->onChange = [this, shown, paleTray] {
+        m_edit.SetBool("tray_icon", shown->IsOn());
+        if (m_edit.GetString("flagsSet", "") == "Nothing") // hidden the old way (before 1.5.0): the flags again
+            m_edit.SetString("flagsSet", "Flagpack");
+        Changed();
+        paleTray();
+        PaleBadgeColors();
+    };
+    paleTray();
 
     // The flag at the text cursor (the engine's CaretFlag.h), with its own look.
     Group(T("У текстового курсора"));
@@ -128,19 +135,28 @@ void SettingsFrame::BuildSounds()
 {
     // The engine's LayoutSound.h: sound_switch, sound_fix - per cent, 0 - none.
     Section(kIconSounds, T("Звуки"));
-    Numbers(T("Звук при переключении раскладки"),
+    FluentChoice* sw = static_cast<FluentChoice*>(Numbers(T("Звук при переключении раскладки"),
             T("Сочетанием FluentSwitcher или Windows, кликом по значку в трее. Звук – switch.wav в папке sounds рядом "
               "с приложением; положите туда en.wav, ru.wav – и у каждого языка будет свой"),
-            "sound_switch", 0, { 0, 30, 60, 100 }, { T("Нет"), T("Тихий"), T("Средний"), T("Громкий") });
-    Numbers(T("Звук при исправлении текста"),
+            "sound_switch", 0, { 0, 30, 60, 100 }, { T("Нет"), T("Тихий"), T("Средний"), T("Громкий") }));
+    FluentChoice* fx = static_cast<FluentChoice*>(Numbers(T("Звук при исправлении текста"),
             T("Когда FluentSwitcher исправляет слово или выделенный текст. Звук – fix.wav в папке sounds"), "sound_fix", 0,
-            { 0, 30, 60, 100 }, { T("Нет"), T("Тихий"), T("Средний"), T("Громкий") });
+            { 0, 30, 60, 100 }, { T("Нет"), T("Тихий"), T("Средний"), T("Громкий") }));
     // sound_bluetooth_ms (the engine's LayoutSound.h): 0,2 s is not enough for every pair (forum, WinnyS, 13.10.2026).
-    Numbers(T("Пауза перед звуком в Bluetooth-наушниках"),
+    wxWindow* bt = Numbers(T("Пауза перед звуком в Bluetooth-наушниках"),
             T("Наушники засыпают в тишине и пропускают начало звука: не слышно щелчка – увеличьте паузу, щелчок "
               "запаздывает – уменьшите. Пока в них что-то играет, паузы нет"),
             "sound_bluetooth_ms", 200, { 0, 100, 200, 500, 1000, 2000 },
             { T("Без паузы"), T("0,1 секунды"), T("0,2 секунды"), T("0,5 секунды"), T("1 секунда"), T("2 секунды") });
+    auto paleSounds = [this, bt] {
+        EnableSettingsCard(bt->GetParent(), m_edit.GetInt("sound_switch", 0) != 0 || m_edit.GetInt("sound_fix", 0) != 0);
+    };
+    for (FluentChoice* c : { sw, fx })
+        c->onChange = [paleSounds, save = c->onChange] {
+            save();
+            paleSounds();
+        };
+    paleSounds();
     FinishPage();
 }
 

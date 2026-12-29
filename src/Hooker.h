@@ -132,7 +132,7 @@ public:
 	// 09.10.2026, rc7: в окне RDP при "Работать в окнах удалённого доступа" ничего не исправлялось). Там работаем
 	// (work_in_remote) - подключаем свой заново: новый перехват встаёт первым. Не работаем - не трогаем.
 	void RemoteFront() {
-		if (!conf_get_unsafe()->work_in_remote || !IsRemoteWindow(GetForegroundWindow())) return;
+		if (!conf_get_unsafe()->WorkInRemoteAny() || !IsRemoteWindow(GetForegroundWindow())) return;
 		LOG_ANY("hook: a remote desktop window in front, hooking the keyboard again - before its client's hook");
 		RehookKeyboard();
 	}

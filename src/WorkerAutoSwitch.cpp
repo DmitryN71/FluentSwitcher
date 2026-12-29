@@ -217,17 +217,18 @@ bool WorkerImplement::AutoSwitchLastWord(bool afterSpace, bool atSign) {
     if (!cfg->autoswitch || !KeyHold::Allowed(m_holdId)) return false;
     auto keys = afterSpace ? m_cycleList.LastWordKeys() : m_cycleList.TrailingWordKeys();
     if (keys.empty()) return false;
-    // record - запомнить слово и причину для журнала (не пароль).
+    // record - запомнить слово и причину для журнала и меню трея (не пароль).
     auto no = [this, &keys](const char* why, bool record = true) {
         LOG_ANY("autoswitch: no, {}", why);
         if (record) {
             std::wstring text;
             for (auto* key : keys) text += InputSender::KeyText(*key, CurLay(), key->is_caps);
             m_autoNo = { text, why };
+            if (!text.empty()) PostLastWord(text, {}, why, false);
         }
         return false;
     };
-    if (cfg->IsSkipProgramTop() || IsPasswordFocus() || ConsoleBlocked() || cfg->IsAutoSwitchOffTop()) {
+    if (cfg->IsSkipProgramTop(true) || IsPasswordFocus() || ConsoleBlocked() || cfg->IsAutoSwitchOffTop()) {
         m_backtrack.OnWindowOrClick();
         return no("a password, a console or an excluded program", false);
     }
@@ -306,6 +307,7 @@ bool WorkerImplement::AutoSwitchLastWord(bool afterSpace, bool atSign) {
         if (decision.reason) {
             LOG_ANY(L"autoswitch: {}: no, {}", typed, LogPlain(std::wstring(decision.reason, decision.reason + strlen(decision.reason))));
             m_autoNo = { typed, decision.reason };
+            if (!atSign) PostLastWord(typed, {}, decision.reason, false);
         }
         if (!atSign && !candidates.empty() && keys.size() >= 2 &&
             !(m_autoSwitched.early && m_autoSwitched.ends == m_wordEnds)) {
@@ -333,8 +335,11 @@ bool WorkerImplement::AutoSwitchLastWord(bool afterSpace, bool atSign) {
         const size_t keep = decision.sliceBegin;
         LOG_ANY(L"autoswitch: {} -> {}: a number, its signs only (keeping {}), the layout stays", typed, there, keep);
         m_autoNo = {};
-        if (FixNumberSigns(wordBegin + keep, other))
-            Journal("switched", typed, typed.substr(0, keep) + there.substr(keep), "a number: its signs only, the layout stays");
+        if (FixNumberSigns(wordBegin + keep, other)) {
+            const std::wstring fixed = typed.substr(0, keep) + there.substr(keep);
+            Journal("switched", typed, fixed, "a number: its signs only, the layout stays");
+            PostLastWord(typed, fixed, {}, true);
+        }
         return true;
     }
 
@@ -356,6 +361,7 @@ bool WorkerImplement::AutoSwitchLastWord(bool afterSpace, bool atSign) {
                                .changes = m_cycleList.Changes() };
             RememberSwitch(from, to);
             Journal("switched", from, to, "the part before a hyphen");
+            PostLastWord(from, to, {}, true);
         }
         return true;
     }
@@ -380,6 +386,7 @@ bool WorkerImplement::AutoSwitchLastWord(bool afterSpace, bool atSign) {
         m_lastSwitchedEarly = false;
         RememberSwitch(from, to);
         Journal("switched", from, to, "the part after a hyphen");
+        PostLastWord(from, to, {}, true);
         return true;
     }
 
@@ -421,6 +428,7 @@ bool WorkerImplement::AutoSwitchLastWord(bool afterSpace, bool atSign) {
                              (BacktrackLearner::LayoutId)lay, (BacktrackLearner::LayoutId)other,
                              lang, candidates[decision.targetIndex].langTag, false, forcedLock, GetTickCount64());
     Journal("switched", from, to, decision.foreignNote ? decision.foreignNote : "");
+    PostLastWord(from, to, {}, true);
     return true;
 }
 
@@ -472,7 +480,7 @@ void WorkerImplement::AutoSwitchEarly() {
     };
     // Без "Не ждать конца слова" сюда приходит только слово "Переключать всегда", набранное целиком (KeyHold::ForcedPoint).
     if (!cfg->autoswitch || !KeyHold::Allowed(m_holdId)) return never("off or too late");
-    if (cfg->IsSkipProgramTop() || IsPasswordFocus() || ConsoleBlocked() || cfg->IsAutoSwitchOffTop())
+    if (cfg->IsSkipProgramTop(true) || IsPasswordFocus() || ConsoleBlocked() || cfg->IsAutoSwitchOffTop())
         return never("a password, a console or an excluded program");
     if (m_autoWord.backspace) return never("Backspace past the word or in what was switched in it");
     if (m_autoWord.undone) return never("fixed or switched back by hand in this word");
@@ -582,6 +590,7 @@ void WorkerImplement::AutoSwitchEarly() {
                              (BacktrackLearner::LayoutId)lay, (BacktrackLearner::LayoutId)other,
                              lang, candidates[decision.targetIndex].langTag, true, forcedLock, GetTickCount64());
     Journal("switched", from, to);
+    PostLastWord(from, to, {}, true);
 }
 
 void WorkerImplement::WarmUpEarly() {
@@ -610,6 +619,104 @@ std::vector<std::wstring> WorkerImplement::AutoSwitchForced() {
     std::vector<std::wstring> words;
     for (const auto& e : conf_get_unsafe()->autoswitch_force) words.push_back(StrUtils::Convert(e));
     return words;
+}
+
+void WorkerImplement::PostLastWord(const std::wstring& typed, const std::wstring& there, const std::string& reason, bool switched) {
+    if (typed.empty()) return;
+    auto* st = new LastWordStatus{ typed, there, reason, switched };
+    if (!PostGuiMessage(WM_LastWordStatus, 0, (LPARAM)st)) delete st;
+}
+
+void WorkerImplement::AddWordToListByHotkey(bool always, const std::wstring& selectedText) {
+    GETCONF;
+    if (IsPasswordFocus() || IsPasswordUia()) return;
+    CheckCurLay();
+    std::wstring raw = selectedText;
+    if (raw.empty()) {
+        auto keys = m_cycleList.LastWordKeys();
+        if (keys.empty()) keys = m_cycleList.TrailingWordKeys();
+        const HKL lay = CurLay();
+        for (auto* k : keys) {
+            auto c = InputSender::KeyText(*k, lay, k->is_caps);
+            if (c.size() == 1) raw += c;
+        }
+    }
+    // Если выделили фразу – берем первое непустое слово; обрезаем пробелы и внешние кавычки/скобки/знаки.
+    StrUtils::trim(raw, L" \t\r\n");
+    if (const size_t sep = raw.find_first_of(L" \t\r\n"); sep != std::wstring::npos)
+        raw.resize(sep);
+    StrUtils::trim(raw, L" \t\r\n,;!?()[]{}«»\"'<>");
+    const bool hasLetter = std::ranges::any_of(raw, [](wchar_t c) { return TwoCaps::IsLetter(c); });
+    if (raw.empty() || raw.size() > 32 || !hasLetter) {
+        LOG_ANY(L"add word hotkey: invalid or empty word, skip");
+        return;
+    }
+
+    // Собираем формы слова во всех включённых раскладках (как wordlist.cpp::FormsOf).
+    std::vector<HKL> layouts{ std::from_range, cfg->layouts_info.EnabledLayouts() };
+    struct Form { std::wstring text, lang; };
+    std::vector<Form> forms{ { raw, {} } };
+    for (HKL from : layouts) {
+        std::vector<std::pair<UINT, bool>> scKeys;
+        for (wchar_t c : raw) {
+            const SHORT vk = VkKeyScanExW(c, from);
+            const UINT sc = vk == -1 ? 0 : MapVirtualKeyExW(LOBYTE(vk), MAPVK_VK_TO_VSC, from);
+            if (vk == -1 || (HIBYTE(vk) & 6) || !sc) { scKeys.clear(); break; }
+            scKeys.push_back({ sc, (HIBYTE(vk) & 1) != 0 });
+        }
+        if (scKeys.empty()) continue;
+        if (forms[0].lang.empty()) forms[0].lang = Utils::GetNameForHKL_simple(from);
+        for (HKL to : layouts) {
+            if (to == from) continue;
+            std::wstring text;
+            for (const auto& [sc, shift] : scKeys) {
+                BYTE st[256] = {};
+                if (shift) st[VK_SHIFT] = 0x80;
+                wchar_t out[4] = {};
+                const UINT vk = MapVirtualKeyExW(sc, MAPVK_VSC_TO_VK, to);
+                if (!vk || ToUnicodeEx(vk, sc, st, out, 4, 4, to) != 1) { text.clear(); break; }
+                text += out[0];
+            }
+            if (text.empty()) continue;
+            const std::wstring lt = AutoSwitch::Lower(text);
+            const bool dup = std::ranges::any_of(forms, [&](const Form& f) { return AutoSwitch::Lower(f.text) == lt; });
+            if (!dup) forms.push_back({ std::move(text), Utils::GetNameForHKL_simple(to) });
+        }
+    }
+
+    // Для "Переключать всегда" выбираем целевую форму (как wordlist.cpp::TargetOf): известное слово > только буквы > латиница.
+    std::wstring chosen = raw;
+    if (always && forms.size() >= 2) {
+        auto isLatin = [](const std::wstring& s) {
+            for (wchar_t c : s) if (TwoCaps::IsLetter(c)) return TwoCaps::ScriptOf(c) == TwoCaps::Script::Latin;
+            return false;
+        };
+        auto lettersOnly = [](const std::wstring& s) {
+            const auto p = AutoSwitch::Letters(s);
+            return !p.core.empty() && (!p.inner || AutoSwitch::OnlyHyphens(p.core));
+        };
+        std::vector<const Form*> known, letters;
+        for (const auto& f : forms) {
+            if (!f.lang.empty() && WordStart::Known(f.text, f.lang) == WordStart::Result::Yes) known.push_back(&f);
+            if (lettersOnly(f.text)) letters.push_back(&f);
+        }
+        if (known.size() == 1) chosen = known[0]->text;
+        else if (letters.size() == 1) chosen = letters[0]->text;
+        else if (!isLatin(raw)) {
+            for (const auto& f : forms) if (isLatin(f.text)) { chosen = f.text; break; }
+        }
+    }
+
+    std::wstring payload = chosen;
+    const std::wstring chosenLow = AutoSwitch::Lower(chosen);
+    for (const auto& f : forms) {
+        if (AutoSwitch::Lower(f.text) != chosenLow) {
+            payload += L'\t';
+            payload += f.text;
+        }
+    }
+    LOG_ANY(L"add word hotkey: {} -> {}", chosen, always ? L"Always switch" : L"Never switch");
+    PostWord(always ? WM_AddToAlwaysSwitch : WM_AddToNeverSwitch, payload);
 }
 
 void WorkerImplement::Journal(const char* what, const std::wstring& from, const std::wstring& to,
@@ -931,7 +1038,7 @@ void WorkerImplement::AutoWordEnd() {
             }
         }
     }
-    if (cfg->autoswitch && !cfg->IsSkipProgramTop() && !IsPasswordFocus() && !ConsoleBlocked() && !cfg->IsAutoSwitchOffTop()) {
+    if (cfg->autoswitch && !cfg->IsSkipProgramTop(true) && !IsPasswordFocus() && !ConsoleBlocked() && !cfg->IsAutoSwitchOffTop()) {
         CheckBacktrackCommit(true);
     }
     m_wordEnds++;
@@ -944,7 +1051,7 @@ void WorkerImplement::AutoWordEnd() {
 
 void WorkerImplement::FixTwoCaps(bool afterSpace, bool atSign) {
     GETCONF;
-    if ((!cfg->two_caps && !cfg->fix_lone_i) || !KeyHold::Allowed(m_holdId) || cfg->IsSkipProgramTop() || IsPasswordFocus() ||
+    if ((!cfg->two_caps && !cfg->fix_lone_i) || !KeyHold::Allowed(m_holdId) || cfg->IsSkipProgramTop(true) || IsPasswordFocus() ||
         ProgramConfig::OwnWindowTop())
         return;
     // Это слово исправили на знаке после него, и исправление отменили: так и оставить - иначе пробел или Enter исправили

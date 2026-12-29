@@ -566,8 +566,9 @@ int main(int argc, char** argv) {
 		// 54 since 1.5.16: nine settings left from SimpleSwitcher were removed (theme, ui_skin, logLevel, separate_ext_mode,
 		// treat_as_letters, fClipboardClearFormat, SkipLowLevelInjectKeys, ShowLangsInTrayMenu, ShowReminderInTrayMenu);
 		// 55 since 1.5.20 (flag_capslock); 57 since 1.6.0 (update_rules, update_beta), 58 with layouts_away,
-		// 59 since 1.7.0 (autoswitch_learn) (plus the hotkeys object).
-		Check("settings file: 59 fields and the hotkeys", file.size() == 60, std::format("{}", file.size()));
+		// 62 since 1.7.0 Stage 3 (autoswitch_learn, work_in_remote_manual, work_in_remote_autoswitch, ui_wordlist_sort)
+		// plus the hotkeys object.
+		Check("settings file: 62 fields and the hotkeys", file.size() == 63, std::format("{}", file.size()));
 		for (const char* gone : { "theme", "ui_skin", "logLevel", "separate_ext_mode", "treat_as_letters", "fClipboardClearFormat",
 		                          "SkipLowLevelInjectKeys", "ShowLangsInTrayMenu", "ShowReminderInTrayMenu" })
 			Check(std::format("settings file: no {}", gone), !file.contains(gone));
@@ -1083,6 +1084,45 @@ int main(int argc, char** argv) {
 		Check("CaretFlag::ClampX: inside stays unchanged", CaretFlag::ClampX(500, bbox, work) == 500);
 		Check("CaretFlag::ClampX: right edge clamped", CaretFlag::ClampX(1910, bbox, work) == 1894);
 		Check("CaretFlag::ClampX: left edge clamped", CaretFlag::ClampX(-10, bbox, work) == -2);
+	}
+
+	// Stage 3 (Plan 10): work_in_remote migration -> work_in_remote_manual / work_in_remote_autoswitch,
+	// ui_wordlist_sort persistence, and new exclusion hotkeys unassigned by default.
+	{
+		const auto confPath = ProgramConfig::GetPath_Conf();
+		struct Cleanup {
+			std::filesystem::path p;
+			~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
+		} cleanup{ confPath };
+		auto writeJson = [&](const char* content) {
+			std::ofstream f(confPath, std::ios::binary | std::ios::trunc);
+			f << content;
+		};
+
+		// Legacy config with work_in_remote=false and no new keys -> both manual and autoswitch become false.
+		writeJson(R"({ "work_in_remote": false, "ui_wordlist_sort": "never=0;always=2;caps=1;programs=0" })");
+		ProgramConfig c1;
+		Check("migration work_in_remote=false loads ok", cfg_details::LoadConfig(c1, false) == TStatus::SW_ERR_SUCCESS);
+		Check("migration work_in_remote=false -> manual=false, autoswitch=false",
+		      !c1.work_in_remote_manual && !c1.work_in_remote_autoswitch && !c1.WorkInRemoteAny());
+		Check("ui_wordlist_sort round-trip loaded", c1.ui_wordlist_sort == "never=0;always=2;caps=1;programs=0");
+
+		// Explicit split override: manual=true, autoswitch=false, legacy work_in_remote=false -> keeps split values.
+		writeJson(R"({ "work_in_remote": false, "work_in_remote_manual": true, "work_in_remote_autoswitch": false })");
+		ProgramConfig c2;
+		Check("explicit split work_in_remote loads ok", cfg_details::LoadConfig(c2, false) == TStatus::SW_ERR_SUCCESS);
+		Check("explicit split work_in_remote keeps manual=true, autoswitch=false",
+		      c2.work_in_remote_manual && !c2.work_in_remote_autoswitch && c2.WorkInRemoteAny());
+
+		// Round-trip serialization preserves ui_wordlist_sort and default-empty new hotkeys.
+		std::stringstream ss;
+		c1.ui_wordlist_sort = "never=0;always=2;caps=1;programs=0";
+		cfg_details::Save_conf_To_Stream(ss, c1);
+		const auto saved = nlohmann::json::parse(ss.str());
+		Check("ui_wordlist_sort saved to json",
+		      saved.value("ui_wordlist_sort", std::string()) == "never=0;always=2;caps=1;programs=0");
+		Check("hk_AddToNeverSwitch default empty", saved["hotkeys"].value("hk_AddToNeverSwitch", std::string("?")).empty());
+		Check("hk_AddToAlwaysSwitch default empty", saved["hotkeys"].value("hk_AddToAlwaysSwitch", std::string("?")).empty());
 	}
 
 	if (failed) {

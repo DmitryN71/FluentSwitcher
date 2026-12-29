@@ -1,7 +1,7 @@
 #include <utility>
 #include <array>
 
-constexpr std::array<std::pair<const char*, const char*>, 47> _Localization_Ukrainian = {{
+constexpr std::array<std::pair<const char*, const char*>, 53> _Localization_Ukrainian = {{
     {"Enabled", "Увімкнено"},
     {"Settings", "Налаштування"},
     {"Change layout for last word", "Змінити розкладку останнього слова"},
@@ -48,5 +48,11 @@ constexpr std::array<std::pair<const char*, const char*>, 47> _Localization_Ukra
     {"FluentSwitcher will restart by itself", "FluentSwitcher перезапуститься сам"},
     {"Click to see what is new", "Натисніть, щоб подивитися, що нового"},
     {"Once more and \"{}\" will not be switched any more", "Ще раз – і «{}» більше не перемикатиметься"},
-    {"You switched it back for the second time. By mistake? Fix it again within 10 seconds", "Ви повернули його вдруге. Якщо помилково – виправте знову протягом 10 секунд"}
+    {"You switched it back for the second time. By mistake? Fix it again within 10 seconds", "Ви повернули його вдруге. Якщо помилково – виправте знову протягом 10 секунд"},
+    {"Add word to Never switch", "Додати слово до «Не перемикати»"},
+    {"Add word to Always switch", "Додати слово до «Перемикати завжди»"},
+    {"\"{}\" added to \"Never switch\"", "«{}» додано до «Не перемикати»"},
+    {"\"{}\" added to \"Always switch\"", "«{}» додано до «Перемикати завжди»"},
+    {"\"{}\" is already in \"Never switch\"", "«{}» уже в «Не перемикати»"},
+    {"\"{}\" is already in \"Always switch\"", "«{}» уже в «Перемикати завжди»"}
 }};

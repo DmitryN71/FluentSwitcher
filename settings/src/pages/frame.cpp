@@ -44,6 +44,19 @@ SettingsFrame::SettingsFrame(const Config& config, const wxString& folder, unsig
     m_pagesSizer = new wxBoxSizer(wxVERTICAL);
 
     HotkeyEditor::s_doubleMs = (unsigned long)m_edit.GetInt("quick_press_ms", 280);
+    InitWordListOrders(m_saved.GetString("ui_wordlist_sort", wxString()), [this](const wxString& value) {
+        m_saved.SetString("ui_wordlist_sort", value);
+        m_edit.SetString("ui_wordlist_sort", value);
+        if (!wxFileExists(m_saved.Path()))
+            return;
+        ConfigLock lock;
+        Config disk;
+        wxString error;
+        if (!disk.Load(m_saved.Path(), &error))
+            return;
+        disk.SetString("ui_wordlist_sort", value);
+        disk.Save(&error);
+    });
     RefreshEngine();
     BuildGeneral();
     BuildAutoSwitch();

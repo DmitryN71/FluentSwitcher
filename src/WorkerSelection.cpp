@@ -38,7 +38,9 @@ TStatus WorkerImplement::GetClipStringCallback() {
     if (data.empty()) {
         LOG_ANY(L"data empty");
     } else {
-        if (m_lastRevertRequest == hk_RevertLine && data.find_first_of(L"\r\n") != std::wstring::npos) {
+        if (Utils::is_in(m_lastRevertRequest, hk_AddToNeverSwitch, hk_AddToAlwaysSwitch)) {
+            AddWordToListByHotkey(m_lastRevertRequest == hk_AddToAlwaysSwitch, data);
+        } else if (m_lastRevertRequest == hk_RevertLine && data.find_first_of(L"\r\n") != std::wstring::npos) {
             // Shift+Home перевода строки не выделяет. Он в буфере - значит, выделять было нечего (курсор
             // в начале строки), а программа по Ctrl+C без выделения скопировала всю строку (VS Code и др.).
             LOG_ANY(L"line: copied text has a line break, nothing was selected. skip");

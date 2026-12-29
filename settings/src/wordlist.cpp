@@ -451,6 +451,7 @@ public:
         m_order = new FluentChoice(this, orders, OrderOf(m_kind));
         m_order->onChange = [this] {
             OrderOf(m_kind) = m_order->GetSelection();
+            NotifyOrderChanged();
             Refill();
         };
         wxBoxSizer* fieldRow = new wxBoxSizer(wxHORIZONTAL);
@@ -492,13 +493,60 @@ public:
     WordListWords Result() const { return { m_words, m_learned }; }
 
 private:
-    // The order chosen for the lists of this kind (m_order), while the settings window is open; at first - alphabetically,
-    // "Переключать всегда" by what is typed.
-    static int& OrderOf(WordKind kind)
+    // The order chosen for the lists of this kind (m_order), persisted via ui_wordlist_sort;
+    // at first - alphabetically, "Переключать всегда" by what is typed.
+    static std::map<WordKind, int>& OrdersMap()
     {
         static std::map<WordKind, int> orders;
-        return orders.try_emplace(kind, 1).first->second;
+        return orders;
     }
+    static std::function<void(const wxString&)>& OrderSaveCallback()
+    {
+        static std::function<void(const wxString&)> cb;
+        return cb;
+    }
+    static int& OrderOf(WordKind kind)
+    {
+        return OrdersMap().try_emplace(kind, 1).first->second;
+    }
+    static wxString FormatOrders()
+    {
+        auto get = [](WordKind k) { return OrderOf(k); };
+        return wxString::Format("never=%d;always=%d;caps=%d;programs=%d", get(WordKind::Never), get(WordKind::Always),
+                                get(WordKind::Caps), get(WordKind::Programs));
+    }
+    static void NotifyOrderChanged()
+    {
+        if (auto& cb = OrderSaveCallback())
+            cb(FormatOrders());
+    }
+public:
+    static void InitOrders(const wxString& saved, std::function<void(const wxString&)> onSave)
+    {
+        OrderSaveCallback() = std::move(onSave);
+        OrdersMap().clear();
+        wxStringTokenizer parts(saved, ";");
+        while (parts.HasMoreTokens())
+        {
+            const wxString tok = parts.GetNextToken().Strip(wxString::both);
+            const int eq = tok.Find('=');
+            if (eq <= 0)
+                continue;
+            const wxString key = tok.Left(eq);
+            long val = 1;
+            if (!tok.Mid(eq + 1).ToLong(&val))
+                continue;
+            if (key == "never" && val >= 0 && val <= 1)
+                OrdersMap()[WordKind::Never] = (int)val;
+            else if (key == "always" && val >= 0 && val <= 2)
+                OrdersMap()[WordKind::Always] = (int)val;
+            else if (key == "caps" && val >= 0 && val <= 1)
+                OrdersMap()[WordKind::Caps] = (int)val;
+            else if (key == "programs" && val >= 0 && val <= 1)
+                OrdersMap()[WordKind::Programs] = (int)val;
+        }
+    }
+private:
 
     wxArrayString Forms(const wxString& word) const
     {
@@ -753,4 +801,9 @@ bool EditWordList(wxWindow* parent, WordKind kind, const wxString& title, const 
         return false;
     *list = dialog.Result();
     return true;
+}
+
+void InitWordListOrders(const wxString& saved, std::function<void(const wxString&)> onSave)
+{
+    WordListDialog::InitOrders(saved, std::move(onSave));
 }

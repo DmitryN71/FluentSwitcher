@@ -392,14 +392,22 @@ void WorkerImplement::ProcessOurHotKey(Message_Hotkey&& keyData) {
 
     // "Следующая раскладка" одним модификатором (Shift, как в Punto) набранное не забывает: это может быть
     // первое нажатие "Shift дважды", которое исправляет слово, набранное до него.
+    // Хоткеи добавления слова в списки тоже не очищают буфер, чтобы взять последнее набранное слово.
     const bool singleSwitch = hk == hk_CycleSwitchLayout && key.OnlyMods() && key.GetKeyup();
-    if (!IsNeedSavedWords(hk) && hk != hk_EmulateCapsLock && !singleSwitch) {
+    if (!IsNeedSavedWords(hk) && hk != hk_EmulateCapsLock && !singleSwitch &&
+        !Utils::is_in(hk, hk_AddToNeverSwitch, hk_AddToAlwaysSwitch)) {
         ClearAllWords();
     }
 
     m_lastRevertRequest = hk;
 
-    LOG_ANY("Hotkey start {}({})", LogPlain(HotKeyTypeName(hk)), (int)hk);
+    if (TestFlag(hk, hk_SetLayout_flag)) {
+        LOG_ANY("Hotkey start SetLayout #{}({})", (int)(hk & ~hk_SetLayout_flag), (int)hk);
+    } else if (TestFlag(hk, hk_RunProgram_flag)) {
+        LOG_ANY("Hotkey start RunProgram #{}({})", (int)(hk & ~hk_RunProgram_flag), (int)hk);
+    } else {
+        LOG_ANY("Hotkey start {}({})", LogPlain(HotKeyTypeName(hk)), (int)hk);
+    }
 
     if (!g_enabled.IsEnabled() && hk != hk_ToggleEnabled) {
         LOG_ANY("Skip hk because disabled");
@@ -442,10 +450,41 @@ void WorkerImplement::ProcessOurHotKey(Message_Hotkey&& keyData) {
         return;
     }
 
-    auto process = [this, hk, cfg, &key]() -> TStatus {
+    auto process = [this, hk, cfg, &key, &detectSelection]() -> TStatus {
         // CHANGE LAYOUT WITHOUT REVERT
 
         IFS_RET(AnalizeTopWnd());
+
+        // Хоткеи добавления выделенного или последнего слова в "Не переключать" / "Переключать всегда" (План 10).
+        if (Utils::is_in(hk, hk_AddToNeverSwitch, hk_AddToAlwaysSwitch)) {
+            if (IsPasswordFocus() || IsPasswordUia()) {
+                LOG_ANY("add word hotkey: password field, skip");
+                RETURN_SUCCESS;
+            }
+            const auto sel = detectSelection();
+            const bool wantSelection = sel.value_or(false) || !m_cycleList.HasAnySymbol();
+            if (wantSelection && !NothingSelectedInScintilla(topWndInfo2.hwnd_top).value_or(false)) {
+                const uint64_t clipGen = ++m_clipGen;
+                int busy = m_clipWorker.busy.Set();
+                Worker()->PostMsg([this, busy](auto) { m_clipWorker.busy.Reset(busy); }, 3000);
+                RequestWaitClip(CLRMY_GET_FROM_CLIP);
+                if (!m_clipWorker.HasBackup()) m_clipWorker.BackupCurrent();
+                Worker()->PostMsg(
+                    [this, clipGen, busy](auto) {
+                        if (clipGen == m_clipGen && m_clipRequest == CLRMY_GET_FROM_CLIP) {
+                            LOG_ANY(L"add word hotkey: no WM_CLIPBOARDUPDATE in 700 ms, clearing request/backup/busy");
+                            m_clipRequest = CLRMY_NONE;
+                            m_clipWorker.ClearBackup();
+                            m_clipWorker.busy.Reset(busy);
+                        }
+                    },
+                    700);
+                IFS_RET(ProcessRevert({ .flags = SW_CLIENT_CTRLC }));
+                RETURN_SUCCESS;
+            }
+            AddWordToListByHotkey(hk == hk_AddToAlwaysSwitch);
+            RETURN_SUCCESS;
+        }
 
         // Первое нажатие уже переключило раскладку (LShift при отпускании), а это было "Shift дважды":
         // раскладку назад, дальше как будто одного нажатия не было.

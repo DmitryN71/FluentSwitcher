@@ -386,7 +386,7 @@ LRESULT CALLBACK Hooker::HookerKeyboard::LowLevelKeyboardProc(
 			// Придерживать можно: не окно от администратора, не удалённый рабочий стол, не консоль (KeyHold::CanHold) и не
 			// программа из исключений - там движок всё равно ничего не исправит, а игра, которая не принимает
 			// отправленных нажатий, потеряла бы придержанное. Последним: это поход за именем программы.
-			auto canHold = [&] { return KeyHold::CanHold(&cfg->autoswitch_console) && !cfg->IsSkipProgramTop(); };
+			auto canHold = [&] { return KeyHold::CanHold(&cfg->autoswitch_console) && !cfg->IsSkipProgramTop(true); };
 			// Программа из "Без автопереключения" (autoswitch_off): там не держим - движок всё равно откажет, а нажатия
 			// ушли бы заново, отправленными (их не принимают некоторые игры и программы). Кроме ДВух ЗАглавных не
 			// латиницей: латинские (ILogger) и i там - имена, движок их не трогает (IsCodeEditor), а русские исправляет.

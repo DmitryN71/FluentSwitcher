@@ -235,7 +235,7 @@ inline bool CanHold(const std::set<std::wstring>* consolePrograms = nullptr) {
 	}
 	else if (RemoteDesktop::IsClientProcess(process)) {
 		CloseHandle(process);
-		res = cfg->work_in_remote;
+		res = cfg->work_in_remote_autoswitch;
 	}
 	else if (Utils::IsSelfElevated()) {
 		CloseHandle(process);

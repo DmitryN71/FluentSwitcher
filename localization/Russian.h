@@ -1,7 +1,7 @@
 #include <utility>
 #include <array>
 
-constexpr std::array<std::pair<const char*, const char*>, 120> _Localization_Russian = {{
+constexpr std::array<std::pair<const char*, const char*>, 126> _Localization_Russian = {{
     {"More info:", "Подробнее:"},
     {"❤ Support ❤", "❤ Поддержать ❤"},
     {"The program develops only thanks to your support! 🤝", "Приложение развивается только благодаря вашей поддержке! 🤝"},
@@ -121,5 +121,11 @@ constexpr std::array<std::pair<const char*, const char*>, 120> _Localization_Rus
     {"FluentSwitcher will restart by itself", "FluentSwitcher перезапустится сам"},
     {"Click to see what is new", "Нажмите, чтобы посмотреть, что нового"},
     {"Once more and \"{}\" will not be switched any more", "Ещё раз – и «{}» больше не будет переключаться"},
-    {"You switched it back for the second time. By mistake? Fix it again within 10 seconds", "Вы вернули его второй раз. Если по ошибке – исправьте снова в ближайшие 10 секунд"}
+    {"You switched it back for the second time. By mistake? Fix it again within 10 seconds", "Вы вернули его второй раз. Если по ошибке – исправьте снова в ближайшие 10 секунд"},
+    {"Add word to Never switch", "Добавить слово в «Не переключать»"},
+    {"Add word to Always switch", "Добавить слово в «Переключать всегда»"},
+    {"\"{}\" added to \"Never switch\"", "«{}» добавлено в «Не переключать»"},
+    {"\"{}\" added to \"Always switch\"", "«{}» добавлено в «Переключать всегда»"},
+    {"\"{}\" is already in \"Never switch\"", "«{}» уже в «Не переключать»"},
+    {"\"{}\" is already in \"Always switch\"", "«{}» уже в «Переключать всегда»"}
 }};

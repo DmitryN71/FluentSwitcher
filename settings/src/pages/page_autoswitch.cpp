@@ -19,21 +19,24 @@ void SettingsFrame::BuildAutoSwitch()
               "перепечатанное после ручной смены раскладки сразу после исправления, пароли, "
               "консоль.\nИсправилось зря – сразу нажмите «Исправить "
               "последнее слово» (Shift дважды): слово вернётся, а на третий раз попадёт в «Не переключать»"));
-    CardTip(Toggle(WithTip(T("Не ждать конца слова")), T("Переключать с четвёртой буквы: njkm станет «толь», ыщьу – some"),
-                   "autoswitch_early", true),
+    wxWindow* earlyRow = Toggle(WithTip(T("Не ждать конца слова")), T("Переключать с четвёртой буквы: njkm станет «толь», ыщьу – some"),
+                   "autoswitch_early", true);
+    CardTip(earlyRow,
             T("Переключает посреди слова, когда так не начинается ни одно слово своего языка, а те же клавиши в другой "
               "раскладке – начало слова. Начала слов – по спискам частых слов, встроенным в приложение (330 тысяч "
               "русских, 150 тысяч английских и 98 тысяч украинских форм), и по списку «Переключать всегда». В конце "
               "слова оно проверяется "
               "ещё раз по словарю.\nПереключилось зря – нажмите «Исправить последнее слово» (Shift дважды): слово вернётся, а на "
               "третий раз его начало попадёт в «Не переключать»"));
-    CardTip(Toggle(WithTip(T("Автообучение списков")),
+    wxWindow* learnRow = Toggle(WithTip(T("Автообучение списков")),
                    T("Запоминать слова в «Не переключать» и «Переключать всегда» после трех отмен или ручных исправлений"),
-                   "autoswitch_learn", true),
+                   "autoswitch_learn", true);
+    CardTip(learnRow,
             T("Включено – после третьей отмены автопереключения (Shift дважды или Backspace со сменой раскладки) слово "
               "попадает в «Не переключать», а после третьего ручного исправления – в «Переключать всегда». "
               "Слова, которые уже есть в «Переключать всегда», и базовые частые слова языка при откате через Backspace "
               "в исключения сами не уходят.\nВыключено – оба списка управляются только вручную"));
+    const size_t listsBefore = m_wordLists.size();
     WordList("autoswitch_exceptions", WordKind::Never, T("Не переключать"),
              T("Например, cv или см – в любой раскладке"),
              T("Слова, которые автопереключение не трогает. Одно слово – в обеих раскладках: cv закрывает и «см»"),
@@ -64,11 +67,13 @@ void SettingsFrame::BuildAutoSwitch()
                "приложение вкладки не узнать: добавьте WindowsTerminal.exe или ConEmu64.exe – и автопереключение будет "
                "во всех вкладках. Не вводите пароли там, где оно включено"));
     // The journal: on / off and "Открыть" (the file, in the folder of the debug log) on one card.
+    wxWindow* journalCard = nullptr;
     {
         ToggleSwitch* journal = nullptr;
         wxStaticText* about = AddSettingsCard(
             m_page, m_column, WithTip(T("Журнал автопереключения")),
             T("Что переключилось само, что вернули и что исправили вручную"), [&](wxWindow* card) {
+                journalCard = card;
                 // The card's colour: the button and the switch round their corners on the colour of their
                 // parent, and the panel's own (the system's) showed as a dark frame around them.
                 wxPanel* box = new wxPanel(card);
@@ -100,6 +105,20 @@ void SettingsFrame::BuildAutoSwitch()
         CardTip(about, T("Файл autoswitch.log в папке log рядом с приложением: по нему видно, где автопереключение "
                          "ошибается и что пропускает. Пароли туда не попадают – в их полях оно не работает"));
     }
+    std::vector<wxWindow*> dependentCards = { earlyRow->GetParent(), learnRow->GetParent() };
+    for (size_t i = listsBefore; i < m_wordLists.size(); ++i)
+        dependentCards.push_back(m_wordLists[i].label->GetParent());
+    if (journalCard) dependentCards.push_back(journalCard);
+    m_refreshAutoSwitchDim = [this, dependentCards] {
+        const bool on = m_autoswitchToggle && m_autoswitchToggle->IsOn();
+        for (wxWindow* card : dependentCards)
+            EnableSettingsCard(card, on);
+    };
+    m_autoswitchToggle->onChange = [this, save = m_autoswitchToggle->onChange] {
+        save();
+        if (m_refreshAutoSwitchDim) m_refreshAutoSwitchDim();
+    };
+    m_refreshAutoSwitchDim();
     // The report for the forum: the journal's errors in a window, to see, edit and copy (JournalReport, ReportDialog).
     AddSettingsCard(m_page, m_column, T("Отчёт об ошибках для форума"),
                     T("Что вы вернули и что исправили вручную – из журнала. Текст видно до отправки"),

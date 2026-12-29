@@ -10,6 +10,7 @@
 
 #include <wx/msw/wrapwin.h>
 
+#include <functional>
 #include <vector>
 
 enum class WordKind
@@ -39,3 +40,6 @@ wxArrayString OtherForms(const wxString& word, const std::vector<HKL>& layouts);
 // *list is the new list.
 bool EditWordList(wxWindow* parent, WordKind kind, const wxString& title, const wxString& about,
                   const std::vector<HKL>& layouts, WordListWords* list);
+
+// Restore and persist word-list sort orders across sessions (ui_wordlist_sort in FluentSwitcher.json).
+void InitWordListOrders(const wxString& saved, std::function<void(const wxString&)> onSave);

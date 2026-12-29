@@ -694,6 +694,20 @@ const std::unordered_map<std::string, const char*>& English()
           "On – after the third auto-switch undo (Shift twice or Backspace + layout switch) a word goes to \"Never switch\", "
           "and after the third manual fix – to \"Always switch\". Words already in \"Always switch\" and core frequent words "
           "never move to exceptions automatically via Backspace.\nOff – both lists are managed manually only" },
+        { "Добавить слово в «Не переключать»", "Add word to \"Never switch\"" },
+        { "Берет выделенное слово или последнее набранное и сразу добавляет в исключения автопереключения",
+          "Takes the selected word or the last typed word and immediately adds it to auto-switch exceptions" },
+        { "Добавить слово в «Переключать всегда»", "Add word to \"Always switch\"" },
+        { "Берет выделенное слово или последнее набранное и сразу добавляет в «Переключать всегда»",
+          "Takes the selected word or the last typed word and immediately adds it to \"Always switch\"" },
+        { "Ручные сочетания в окнах удаленного доступа", "Manual hotkeys in remote desktop windows" },
+        { "Удаленный рабочий стол, AnyDesk, TeamViewer, виртуальные машины: исправление по сочетанию, смена "
+          "раскладки и регистр",
+          "Remote Desktop, AnyDesk, TeamViewer, virtual machines: hotkey fixes, layout switching, and case changes" },
+        { "Автопереключение в окнах удаленного доступа", "Auto switch in remote desktop windows" },
+        { "Выключите, если FluentSwitcher стоит и на удаленном компьютере – иначе автопереключение сработает на "
+          "обеих сторонах",
+          "Turn off if FluentSwitcher also runs on the remote computer – otherwise auto switch fires on both sides" },
     };
     return table;
 }

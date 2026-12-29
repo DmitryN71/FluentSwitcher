@@ -129,6 +129,11 @@ public:
 				                .callback = m_updateAction, .icon = 0xE896 }); // стрелка вниз - загрузка
 				res.push_back({ .is_separator = true });
 			}
+			// Серая строка "Последнее слово: причина" при включенном автопереключении (План 10).
+			if (conf_get_unsafe()->autoswitch && !m_lastWord.typed.empty()) {
+				res.push_back({ .name = FormatLastWord(m_lastWord, conf_get_unsafe()->gui_lang), .is_disabled = true });
+				res.push_back({ .is_separator = true });
+			}
 			// Значки - знаки шрифта Segoe Fluent Icons: шестерёнка, клавиатура, выход.
 			res.push_back({ .name = LOC("Settings"), .callback = []() { show_main_wind(); }, .icon = 0xE713 });
 			res.push_back({ .name = LOC("Enabled"), .callback = []() { try_toggle_enable(); }, .is_checkbox = true,
@@ -179,9 +184,81 @@ public:
 			tip += L"\n" + StrUtils::Convert(std::vformat(LOC("Version {} is out"), std::make_format_args(m_newer)));
 		tray.SetTip(tip);
 	}
+	void SetLastWord(const LastWordStatus& status) {
+		m_lastWord = status;
+	}
 private:
+	static std::string TranslateReason(const std::string& reason, const std::string& lang) {
+		struct Entry { const char* raw; const char* ru; const char* uk; const char* en; };
+		static constexpr Entry kTable[] = {
+			{ "a word as typed", "слово в своей раскладке", "слово у своїй розкладці", "word as typed" },
+			{ "not a word in the other layout", "нет слова в другой раскладке", "немає слова в іншій розкладці", "not a word in other layout" },
+			{ "looks like a typo", "похоже на опечатку", "схоже на одруківку", "looks like a typo" },
+			{ "shifted space typo", "сдвинутый пробел", "зсунутий пробіл", "shifted space typo" },
+			{ "exception", "в «Не переключать»", "у «Не перемикати»", "in Never switch" },
+			{ "rule exception", "встроенное исключение", "вбудований виняток", "built-in exception" },
+			{ "too short", "слишком короткое", "занадто коротке", "too short" },
+			{ "too long", "слишком длинное", "занадто довге", "too long" },
+			{ "a short word alone", "короткое слово без контекста", "коротке слово без контексту", "short word alone" },
+			{ "a frequent short word as typed", "частое слово в своей раскладке", "часте слово у своїй розкладці", "frequent short word" },
+			{ "a short word with a sign after it", "короткое слово со знаком", "коротке слово зі знаком", "short word with sign" },
+			{ "digits", "содержит цифры", "містить цифри", "contains digits" },
+			{ "not letters", "не буквы", "не літери", "not letters" },
+			{ "mixed letters", "смешанный алфавит", "змішаний алфавіт", "mixed scripts" },
+			{ "abbreviation", "аббревиатура", "абревіатура", "abbreviation" },
+			{ "no vowels (an abbreviation)", "нет гласных (аббревиатура)", "немає голосних (абревіатура)", "no vowels (abbreviation)" },
+			{ "repeated letters", "повтор букв", "повтор літер", "repeated letters" },
+			{ "technical prefix", "технический префикс", "технічний префікс", "technical prefix" },
+			{ "not one word in the other layout", "не одно слово там", "не одне слово там", "not one word there" },
+			{ "a letter turns into a sign at the start", "буква станет знаком в начале", "літера стане знаком на початку", "letter becomes sign at start" },
+			{ "a letter turns into a sign at the end", "буква станет знаком в конце", "літера стане знаком у кінці", "letter becomes sign at end" },
+			{ "a letter is a sign after a rare word there", "редкое слово перед знаком", "рідкісне слово перед знаком", "rare word before sign" },
+			{ "an abbreviation of its own language before a hyphen", "своя аббревиатура до дефиса", "своя абревіатура до дефіса", "own abbreviation before hyphen" },
+			{ "no dictionary of the typed language", "нет словаря текущей раскладки", "немає словника поточної розкладки", "no dictionary for typed layout" },
+			{ "no dictionary of the other layout", "нет словаря другой раскладки", "немає словника іншої розкладки", "no dictionary for other layout" },
+			{ "same in the other layout", "совпадает в другой раскладке", "збігається в іншій розкладці", "same in other layout" },
+			{ "nothing to switch to", "нет подходящей раскладки", "немає підхожої розкладки", "nothing to switch to" },
+			{ "Backspace past the word or in what was switched in it", "было стирание Backspace", "було стирання Backspace", "erased with Backspace" },
+			{ "fixed or switched back by hand in this word", "исправлено вручную", "виправлено вручну", "fixed by hand" },
+			{ "the layout was switched in this word", "раскладка менялась в слове", "розкладка змінювалась у слові", "layout switched mid-word" },
+			{ "typed again after the layout was switched back by hand", "пауза после ручного отката", "пауза після ручного відкату", "paused after manual undo" },
+			{ "after a backslash: a template, a path or a command", "после «\\» (путь/шаблон)", "після «\\» (шлях/шаблон)", "after backslash" },
+			{ "a key that is not one letter", "небуквенная клавиша", "нелітерна клавіша", "non-letter key" },
+		};
+		const bool isRu = lang == "Russian";
+		const bool isUk = lang == "Ukrainian";
+		for (const auto& e : kTable) {
+			if (reason == e.raw) return isRu ? e.ru : isUk ? e.uk : e.en;
+		}
+		return reason;
+	}
+	static std::wstring Ellipsize(std::wstring s, size_t maxLen = 18) {
+		if (s.size() > maxLen) {
+			s.resize(maxLen - 1);
+			s += L'\u2026';
+		}
+		return s;
+	}
+	static std::string FormatLastWord(const LastWordStatus& st, const std::string& lang) {
+		const bool isRu = lang == "Russian";
+		const bool isUk = lang == "Ukrainian";
+		const std::string prefix = isRu ? "Последнее: " : isUk ? "Останнє: " : "Last: ";
+		const std::string typed = StrUtils::Convert(Ellipsize(st.typed));
+		if (st.switched && !st.there.empty()) {
+			const std::string there = StrUtils::Convert(Ellipsize(st.there));
+			return isRu || isUk ? (prefix + "«" + typed + "» -> «" + there + "»")
+			                    : (prefix + "\"" + typed + "\" -> \"" + there + "\"");
+		}
+		const std::string why = TranslateReason(st.reason, lang);
+		if (why.empty()) {
+			return isRu || isUk ? (prefix + "«" + typed + "»") : (prefix + "\"" + typed + "\"");
+		}
+		return isRu || isUk ? (prefix + "«" + typed + "» – " + why)
+		                    : (prefix + "\"" + typed + "\" – " + why);
+	}
 	std::string m_newer;
 	std::function<void()> m_updateAction;
+	LastWordStatus m_lastWord;
 public:
 	void Update(HKL lay = 0) {
 

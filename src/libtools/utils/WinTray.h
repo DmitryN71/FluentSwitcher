@@ -8,6 +8,7 @@ public:struct TrayItem {
 		string name;
 		std::function<void()> callback;
 		bool is_separator = false;
+		bool is_disabled = false;
 		bool is_checkbox = false;
 		bool edit_val = false;
 		wchar_t icon = 0; // значок пункта в меню Windows 11 (знак шрифта Segoe Fluent Icons)
@@ -197,7 +198,8 @@ public:
 		std::vector<FluentMenu::Item> items;
 		for (auto& it : last_menu) {
 			items.push_back({ .text = StrUtils::Convert(it.name), .icon = it.icon, .separator = it.is_separator,
-			                  .toggle = it.is_checkbox, .on = it.edit_val, .action = it.callback, .state = it.state });
+			                  .disabled = it.is_disabled, .toggle = it.is_checkbox, .on = it.edit_val,
+			                  .action = it.callback, .state = it.state });
 		}
 		std::wstring title = L"FluentSwitcher ";
 		for (const char* p = details::SW_VERSION; *p; ++p) title += (wchar_t)*p;
@@ -208,6 +210,10 @@ public:
 			i++;
 			if (it.is_separator) {
 				AppendMenu(hMenu, MF_SEPARATOR, 0, NULL);
+				continue;
+			}
+			if (it.is_disabled) {
+				AppendMenu(hMenu, MF_STRING | MF_GRAYED | MF_DISABLED, 0, StrUtils::Convert(it.name).c_str());
 				continue;
 			}
 			if (it.is_checkbox) {

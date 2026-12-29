@@ -32,6 +32,7 @@ public:
 		std::wstring text;
 		wchar_t icon = 0;      // знак шрифта значков, 0 - без значка
 		bool separator = false;
+		bool disabled = false; // некликабельный серый пункт (например, последнее проверенное слово)
 		bool toggle = false;   // переключатель справа (вместо галочки); щелчок по нему меню не закрывает
 		bool on = false;
 		std::function<void()> action;
@@ -55,7 +56,7 @@ public:
 		static constexpr float kPad = 4, kTitle = 26, kItem = 30, kSeparator = 7, kInset = 12, kIcon = 16, kGap = 12,
 		                       kToggleW = 36, kToggleH = 18, kToggleGap = 16, kKnob = 5, kMinWidth = 160, kRadius = 4;
 
-		bool Selectable(int i) const { return i >= 0 && i < (int)items.size() && !items[i].separator; }
+		bool Selectable(int i) const { return i >= 0 && i < (int)items.size() && !items[i].separator && !items[i].disabled; }
 
 		bool Layout(IDWriteFactory* dw) {
 			using Microsoft::WRL::ComPtr;
@@ -72,6 +73,10 @@ public:
 			bool toggles = false;
 			for (const auto& it : items) {
 				if (it.separator) continue;
+				if (it.disabled) {
+					text = (std::max)(text, (std::min)(measure(it.text, m_small.Get()), 280.0f));
+					continue;
+				}
 				text = (std::max)(text, measure(it.text, m_text.Get()));
 				toggles = toggles || it.toggle;
 			}
@@ -139,9 +144,18 @@ public:
 					rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 					continue;
 				}
-				if (i == pressed || i == hover)
+				if (!it.disabled && (i == pressed || i == hover))
 					rt->FillRoundedRectangle({ r, kRadius, kRadius }, fill(i == pressed ? pressFill : hoverFill));
 				float x = r.left + kInset;
+				if (it.disabled) {
+					if (it.icon) {
+						rt->DrawText(&it.icon, 1, m_icon.Get(), { x, r.top, x + kIcon, r.bottom }, fill(text2));
+						x += kIcon + kGap;
+					}
+					rt->DrawText(it.text.c_str(), (UINT32)it.text.size(), m_small.Get(), { x, r.top, r.right - kInset, r.bottom },
+					             fill(text2), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+					continue;
+				}
 				if (it.icon)
 					rt->DrawText(&it.icon, 1, m_icon.Get(), { x, r.top, x + kIcon, r.bottom }, fill(text));
 				x += kIcon + kGap;

@@ -29,6 +29,16 @@ static const UINT WM_ForegroundChanged = 0xBFFF - 14; // окно впереди
                                                       // (MouseFlag.h)
 static const UINT WM_RulesResult = 0xBFFF - 12; // lParam - RulesFile::Refreshed* от потока правил (gui2/main.cpp)
 static const UINT WM_CapsLockNotif = 0xBFFF - 13; // wParam 0 - отпустили CapsLock (стрелка у флага); wParam 1 - возврат с UAC / экрана блокировки / RDP (погасить CapsLock при capslock_off), gui2/main.cpp
+static const UINT WM_AddToNeverSwitch = 0xBFFF - 11; // lParam - std::wstring* ("word\tother1\t..."): добавить в "Не переключать"
+static const UINT WM_AddToAlwaysSwitch = 0xBFFF - 10; // lParam - std::wstring* ("word\tother1\t..."): добавить в "Переключать всегда"
+static const UINT WM_LastWordStatus = 0xBFFF - 9; // lParam - LastWordStatus*: последнее проверенное/переключенное слово для меню трея
+
+struct LastWordStatus {
+	std::wstring typed;
+	std::wstring there;
+	std::string reason;
+	bool switched = false;
+};
 
 static const UINT c_timerKeyloggerDefence = 12;
 static const TChar c_sArgAutostart[] = L"/autostart";

@@ -212,7 +212,7 @@ private:
 			std::wstring path, name;
 			m_excluded = pid && Utils::GetProcLowerNameByPid(pid, path, name) == TStatus::SW_ERR_SUCCESS && !name.empty() &&
 				(cfg->disableInPrograms.contains(name) || cfg->disableInPrograms.contains(path) ||
-				 (!cfg->work_in_remote && RemoteDesktop::IsClient(name)));
+				 (!cfg->WorkInRemoteAny() && RemoteDesktop::IsClient(name)));
 			if (m_excluded) LOG_ANY(L"mouse flag: none in {} (Don't work in apps)", LogPlain(name));
 		}
 		return m_excluded;

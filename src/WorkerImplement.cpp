@@ -2,6 +2,7 @@
 #include "ParseSnippet.h"
 #include "LayoutConvert.h"
 #include "AutoSwitch.h"
+#include "AutoSwitchEngine.h"
 #include "WordStart.h"
 #include "FieldText.h"
 #include "Translit.h"
@@ -406,17 +407,13 @@ bool IsBackslashKey(const TKeyBaseInfo& key) {
     return any;
 }
 
-// Слово tail[0] переключается из lay в other: с какой клавиши переводить вместе с короткими словами перед ним
-// (AutoSwitch::Retro, до трёх слов, подряд); tail[0].begin - только само слово. Слово сразу после "\" - не наше: на
-// нём (и дальше назад) - стоп ("\ns ghbdtn" - не "\ты привет"; ревью 25.10.2026).
-size_t RetroBegin(const CycleRevertList& list, const std::vector<CycleRevertList::TailWord>& tail, bool fixedBefore,
-                  const CycleRevertList::TailWord& fixedWord, HKL lay, HKL other,
-                  const std::vector<std::wstring>& exceptions, size_t selfLetters = 4, bool log = true) {
-    if (tail.empty()) return list.Size();
-    const std::wstring lang = Utils::GetNameForHKL_simple(lay), otherLang = Utils::GetNameForHKL_simple(other);
+std::vector<AutoSwitch::RetroWord> BuildRetroWords(const CycleRevertList& list,
+                                                   const std::vector<CycleRevertList::TailWord>& tail, bool fixedBefore,
+                                                   const CycleRevertList::TailWord& fixedWord, HKL lay, HKL other) {
+    std::vector<AutoSwitch::RetroWord> words;
+    if (tail.empty()) return words;
     bool currentCaps = false;
     for (size_t k = tail[0].begin; k < tail[0].end; k++) currentCaps = currentCaps || list.KeyAt(k).is_caps;
-    std::vector<AutoSwitch::RetroWord> words;
     for (size_t i = 1; i < tail.size(); i++) {
         const auto& word = tail[i];
         AutoSwitch::RetroWord w{ TailText(list, word.begin, word.end, lay), TailText(list, word.begin, word.end, other) };
@@ -431,6 +428,18 @@ size_t RetroBegin(const CycleRevertList& list, const std::vector<CycleRevertList
         words.push_back(w);
         if (!w.sameLayout) break;
     }
+    return words;
+}
+
+// Слово tail[0] переключается из lay в other: с какой клавиши переводить вместе с короткими словами перед ним
+// (AutoSwitch::Retro, до трёх слов, подряд); tail[0].begin - только само слово. Слово сразу после "\" - не наше: на
+// нём (и дальше назад) - стоп ("\ns ghbdtn" - не "\ты привет"; ревью 25.10.2026).
+size_t RetroBegin(const CycleRevertList& list, const std::vector<CycleRevertList::TailWord>& tail, bool fixedBefore,
+                  const CycleRevertList::TailWord& fixedWord, HKL lay, HKL other,
+                  const std::vector<std::wstring>& exceptions, size_t selfLetters = 4, bool log = true) {
+    if (tail.empty()) return list.Size();
+    const std::wstring lang = Utils::GetNameForHKL_simple(lay), otherLang = Utils::GetNameForHKL_simple(other);
+    const auto words = BuildRetroWords(list, tail, fixedBefore, fixedWord, lay, other);
     const size_t count = AutoSwitch::RetroCount(
         words, lang, otherLang, exceptions, [&](const std::wstring& w) { return WordStart::CheckWord(w, lang); },
         selfLetters);
@@ -595,54 +604,18 @@ bool WorkerImplement::AutoSwitchLastWord(bool afterSpace, bool atSign) {
         return no("after a backslash: a template, a path or a command");
     const auto exceptions = AutoSwitchExceptions();
     const auto forced = AutoSwitchForced();
-    // После щелчка или стрелок в том же окне могли дописывать середину слова: короткие куски (там меньше четырёх букв) не
-    // трогаем - если только перед словом в поле не пробел, начало строки или знак (Дмитрий 06.10: щёлкнул в поле ответа,
-    // набрал "nj - "Это" ждало соседа). Поле спрашиваем раз за слово и только когда нужно: о коротком и о том, что не
-    // может быть русским (AutoSwitch::NotRussian); что уже ответило посреди этого слова (AutoSwitchEarly) - не снова.
-    std::optional<int> boundary;
-    auto afterBoundary = [&] {
-        if (!m_autoWord.moved) return true;
-        if (!boundary) {
-            if (m_autoWord.boundary != -1)
-                boundary = m_autoWord.boundary;
-            else {
-                boundary = StartedAfterBoundary(typed);
-                LOG_ANY(L"autoswitch: {} after a click or arrows, before it in the field: {}", typed,
-                        boundary == 1 ? L"not a letter" : boundary == 0 ? L"a letter" : L"unknown");
-            }
-        }
-        return boundary == 1;
-    };
-    auto minLetters = [&](const std::wstring& there) -> size_t {
-        if (!m_autoWord.moved) return 2;
-        const size_t n = AutoSwitch::Letters(there).core.size();
-        if (n < 2 || n >= 4) return 4;
-        return afterBoundary() ? 2 : 4;
-    };
-    auto dictionary = [](HKL l) {
-        return [lang = Utils::GetNameForHKL_simple(l)](const std::wstring& w) { return WordStart::CheckWord(w, lang); };
-    };
-    auto suggestions = [](HKL l) {
-        return [lang = Utils::GetNameForHKL_simple(l)](const std::wstring& w) { return SpellCheck::Suggest(w, lang); };
-    };
-    // Словарь своего языка и для прописных (словарь Windows прописные принимает любые).
-    auto spellEvenCaps = [&lang](const std::wstring& w) { return WordStart::CheckWordEvenCaps(w, lang); };
     // Слово перед этим - контекст коротких слов (AutoSwitch.h); слова перед ним - их переводят вместе с этим.
     bool fixedBefore = false;
     CycleRevertList::TailWord fixedWord;
     const auto tail = m_cycleList.TailWords(afterSpace, 6, &fixedBefore, &fixedWord);
-    // Контекст нужен только коротким словам - и считается тогда (в нём поход в словарь за словом перед этим).
-    std::optional<AutoSwitch::Context> contextCache;
-    auto context = [&]() -> const AutoSwitch::Context& {
-        if (!contextCache) contextCache = ContextBefore(m_cycleList, tail, fixedBefore, fixedWord, lay);
-        return *contextCache;
-    };
     const size_t total = m_cycleList.Size();
     const size_t wordBegin = tail.empty() ? total - keys.size() - (afterSpace ? 1 : 0) : tail[0].begin;
     const size_t wordEnd = wordBegin + keys.size();
+
+    std::vector<HKL> candidateHkls;
+    std::vector<AutoSwitch::CandidateLayout> candidates;
     for (HKL other : cfg->layouts_info.EnabledLayouts()) {
         if (other == lay) continue;
-        const std::wstring otherLang = Utils::GetNameForHKL_simple(other);
         std::wstring there;
         for (auto* key : keys) {
             auto c = InputSender::KeyText(*key, other, key->is_caps);
@@ -653,236 +626,143 @@ bool WorkerImplement::AutoSwitchLastWord(bool afterSpace, bool atSign) {
             there += c;
         }
         if (there.empty()) continue;
-        // Те же буквы и там (русская и украинская раскладки - почти одни клавиши): переключить значило бы сменить только
-        // раскладку посреди текста.
-        if (AutoSwitch::Lower(there) == AutoSwitch::Lower(typed)) continue;
-        // Число с точками и запятыми на клавишах-буквах ("1ю5ю3" - 1.5.3, "м1ю5ю4" - v1.5.4): знаки - той раскладки,
-        // раскладка остаётся; русское сокращение впереди ("пю1ю2" - п.1.2) - как набрано (AutoSwitch::NumberFix).
-        if (const int keep = AutoSwitch::NumberFix(typed, there); keep >= 0) {
-            if (IsPasswordUia()) return no("a password field", false);
-            if (!KeyHold::Claim(m_holdId)) return no("too late: the keys went on", false);
-            KeyHold::Claimed claimed{ m_holdId };
-            LOG_ANY(L"autoswitch: {} -> {}: a number, its signs only (keeping {}), the layout stays", typed, there, keep);
-            m_autoNo = {};
-            if (FixNumberSigns(wordBegin + keep, other))
-                Journal("switched", typed, typed.substr(0, keep) + there.substr(keep), "a number: its signs only, the layout stays");
-            return true;
+        candidateHkls.push_back(other);
+        candidates.push_back({ Utils::GetNameForHKL_simple(other), std::move(there), {} });
+    }
+
+    AutoSwitch::WordContext ctx;
+    ctx.minLetters = 2;
+    ctx.movedAfterClick = m_autoWord.moved;
+    ctx.atSign = atSign;
+    ctx.prevHas2Letters = tail.size() >= 2 &&
+        AutoSwitch::Letters(TailText(m_cycleList, tail[1].begin, tail[1].end, lay)).core.size() >= 2;
+    if (tail.size() >= 2 && tail[1].lay == lay)
+        ctx.prevTypedSameLayout = TailText(m_cycleList, tail[1].begin, tail[1].end, lay);
+    else if (tail.size() < 2 && fixedBefore && fixedWord.begin < fixedWord.end &&
+             m_cycleList.LayAt(fixedWord.end - 1) == lay)
+        ctx.prevTypedSameLayout = TailText(m_cycleList, fixedWord.begin, fixedWord.end, lay);
+    ctx.lazyBoundary = [&]() -> int {
+        if (m_autoWord.boundary != -1) return m_autoWord.boundary;
+        const int b = StartedAfterBoundary(typed);
+        LOG_ANY(L"autoswitch: {} after a click or arrows, before it in the field: {}", typed,
+                b == 1 ? L"not a letter" : b == 0 ? L"a letter" : L"unknown");
+        return b;
+    };
+    ctx.lazyPrevContext = [&]() { return ContextBefore(m_cycleList, tail, fixedBefore, fixedWord, lay); };
+    ctx.lazyRetroWords = [&](size_t idx) {
+        return BuildRetroWords(m_cycleList, tail, fixedBefore, fixedWord, lay, candidateHkls[idx]);
+    };
+
+    const AutoSwitch::DefaultDictionaryProvider dict;
+    const auto decision = AutoSwitch::DecideEndOfWord(typed, lang, candidates, ctx, exceptions, forced, dict);
+
+    if (decision.kind == AutoSwitch::SwitchKind::None) {
+        if (decision.reason) {
+            LOG_ANY(L"autoswitch: {}: no, {}", typed, LogPlain(std::wstring(decision.reason, decision.reason + strlen(decision.reason))));
+            m_autoNo = { typed, decision.reason };
         }
-        // "Переключать всегда" - без словаря и правил (кроме исключений): "еру" - the, "ф" - a. Так же - адрес, набранный не
-        // в той раскладке, если набранное не слово своего языка: "еюьу" - t.me (AutoSwitch::Address; "июля" там - "b.kz").
-        const bool address = AutoSwitch::Address(typed, there) &&
-                             (std::any_of(typed.begin(), typed.end(), iswdigit) || dictionary(lay)(typed) != SpellCheck::Result::Word);
-        // И сокращение из встроенного списка, которое словарь не решит: "ГЫИ" - USB, "BYY" - ИНН, "Секд" - Ctrl, "зды" - pls,
-        // "АИЩ" - FBO (AutoSwitch::KnownShort).
-        const bool known = !address && AutoSwitch::KnownShort(typed, there, lang, otherLang, spellEvenCaps);
-        const bool userForced = AutoSwitch::Forced(typed, there, forced);
-        const bool ruleExcept = AutoSwitch::RuleExcepted(typed, there);
-        const bool force = (userForced || ((address || known) && !ruleExcept)) &&
-                           !AutoSwitch::Excepted(typed, there, exceptions);
-        const char* foreign = nullptr; // там не слово, но набранное - не своего языка: почему (для журнала)
-        auto shortWord = AutoSwitch::Short::No;
-        if (!force) {
-            // ПРОПИСНЫМИ от четырёх букв ("DJPVTPLBZ" - "ВОЗМЕЗДИЯ") - по слову с заглавной, не аббревиатура.
-            const bool caps = AutoSwitch::CapsWord(typed, there);
-            const std::wstring typedAs = caps ? AutoSwitch::Titled(typed) : typed;
-            const std::wstring thereAs = caps ? AutoSwitch::Titled(there) : there;
-            const char* why = AutoSwitch::Skip(typedAs, thereAs, 2, exceptions);
-            if (!why)
-                why = AutoSwitch::DecideWhy(typedAs, thereAs, dictionary(lay), dictionary(other), suggestions(lay),
-                                            suggestions(other), ShortWords::TrustDictionary(lang), lang);
-            if (why && strcmp(why, "looks like a typo") == 0 && context() != AutoSwitch::Context::Same &&
-                (afterBoundary() || boundary != 0)) {
-                const bool partner = tail.size() >= 2 &&
-                    AutoSwitch::Letters(TailText(m_cycleList, tail[1].begin, tail[1].end, lay)).core.size() >= 2 &&
-                    RetroBegin(m_cycleList, tail, fixedBefore, fixedWord, lay, other, exceptions,
-                               AutoSwitch::Letters(thereAs).core.size(), false) < tail[0].begin;
-                if (AutoSwitch::FrequentThereNotTypo(thereAs, otherLang, context(), partner))
-                    why = nullptr;
-            }
-            // Аббревиатура своего языка перед дефисом ("PHP-yt"): целиком - нет, разве что часть после дефиса (ниже).
-            if (!why && AutoSwitch::OwnAbbreviationPart(typed, there, lang, otherLang))
-                why = "an abbreviation of its own language before a hyphen";
-            if (!why && AutoSwitch::Letters(there).core.size() < minLetters(there))
-                why = "too short";
-            // Там не слово (или после щелчка/стрелок в поле без TextPattern три буквы сочли короткими) - но с Ы, Ь в начале
-            // по-русски не пишут ("Ыфин" - Saby; AutoSwitch::NotRussian), или в набранном сочетания букв, каких в своём языке
-            // не бывает, а там - обычные ("ФЗЛЬшккщк" - APKMirror, "фив" - abd; AutoSwitch::Implausible).
-            // После щелчка или стрелок - если перед словом в поле не буква: могли дописывать середину слова.
-            if (why && (strcmp(why, "not a word in the other layout") == 0 || strcmp(why, "too short") == 0)) {
-                const bool wasNotWord = strcmp(why, "not a word in the other layout") == 0;
-                if (AutoSwitch::NotRussian(typed, there, lang, otherLang, spellEvenCaps, suggestions(lay)))
-                    foreign = "not a Russian word";
-                else if (AutoSwitch::Implausible(typed, there, lang, otherLang, spellEvenCaps, suggestions(lay)))
-                    foreign = "letters unusual for its language";
-                if (foreign && !afterBoundary() && boundary == 0) foreign = nullptr;
-                if (foreign) {
-                    why = nullptr;
-                    if (!wasNotWord) foreign = nullptr;
-                }
-            }
-            // ПРОПИСНЫЕ в три-четыре буквы, каких по-русски не бывает ("ЫЙЕ" - SQT; AutoSwitch::CapsNotRussian): сокращение
-            // не из списка. После клика или стрелок - как выше.
-            if (why && (strcmp(why, "abbreviation") == 0 || strcmp(why, "no vowels (an abbreviation)") == 0 ||
-                        strcmp(why, "not a word in the other layout") == 0) &&
-                !AutoSwitch::Excepted(typed, there, exceptions) && !ruleExcept &&
-                AutoSwitch::CapsNotRussian(typed, there, lang, otherLang, spellEvenCaps, suggestions(lay)) &&
-                (afterBoundary() || boundary != 0)) {
-                foreign = "capitals no Russian word has";
-                why = nullptr;
-            }
-            // На знаке посреди набора: буква там стала знаком после редкого слова ("Нуцж" - "Yew;") - опечатка в своём слове,
-            // которое пишут дальше, а не слово там. Языку без списков частых слов - не судим.
-            auto frequentThere = [&otherLang](const std::wstring& w) {
-                return !WordStart::Available(otherLang) ||
-                    (w.size() <= 3 ? ShortWords::Frequent(w, otherLang) : WordStart::IsWord(w, otherLang, true));
-            };
-            if (!why && atSign && AutoSwitch::RareBeforeSign(typedAs, thereAs, frequentThere))
-                why = "a letter is a sign after a rare word there";
-            // Частое короткое слово своего языка ("шт", "руб", "ул", "gb") словарь может и не знать: "5 шт" - не "5 in".
-            if (!why && AutoSwitch::FrequentAsTyped(typed, lang, there))
-                why = "a frequent short word as typed";
-            // Короткое слово, которое словарь пропускает (ns - "ты", tot - "еще", "f&" - "а?"): по частоте и соседям.
-            if (why && !AutoSwitch::Excepted(typed, there, exceptions) && !ruleExcept &&
-                (strcmp(why, "too short") == 0 || strcmp(why, "a word as typed") == 0 ||
-                 strcmp(why, "a short word with a sign after it") == 0)) {
-                shortWord = AutoSwitch::ShortWord(typed, there, lang, otherLang, context(), dictionary(lay));
-                if (shortWord != AutoSwitch::Short::No) {
-                    LOG_ANY(L"autoswitch: {} / {}: a short word, {}", typed, there, LogPlain(std::wstring(why, why + strlen(why))));
-                    why = nullptr;
-                }
-            }
-            if (why) {
-                LOG_ANY(L"autoswitch: {} / {}: no, {}", typed, there, LogPlain(std::wstring(why, why + strlen(why))));
-                // Целиком - нет, но не в той раскладке только часть после дефиса ("legacy-yfcnhjqrb" - "legacy-настройки",
-                // "PHP-yt" - "PHP-не"; AutoSwitch::HyphenTail) или только часть до дефиса ("ШЗ-адрес" - "IP-адрес",
-                // "ПшеРги-репозиторий" - "GitHub-репозиторий"; AutoSwitch::HyphenHead).
-                auto partSwitches = [&](const std::wstring& ty, const std::wstring& th, bool allowShort) {
-                    if (AutoSwitch::Excepted(ty, th, exceptions)) return false;
-                    if (AutoSwitch::Forced(ty, th, forced)) return true;
-                    if (AutoSwitch::RuleExcepted(ty, th)) return false;
-                    if (AutoSwitch::KnownShort(ty, th, lang, otherLang, spellEvenCaps))
-                        return true;
-                    if (!allowShort && AutoSwitch::Letters(th).core.size() < 3) return false;
-                    const bool partCaps = AutoSwitch::CapsWord(ty, th);
-                    const std::wstring tyAs = partCaps ? AutoSwitch::Titled(ty) : ty;
-                    const std::wstring thAs = partCaps ? AutoSwitch::Titled(th) : th;
-                    const char* w = AutoSwitch::Skip(tyAs, thAs, allowShort ? 2 : 3, exceptions);
-                    if (!w)
-                        w = AutoSwitch::DecideWhy(tyAs, thAs, dictionary(lay), dictionary(other), suggestions(lay),
-                                                  suggestions(other), ShortWords::TrustDictionary(lang), lang);
-                    if (!w) return !AutoSwitch::FrequentAsTyped(ty, lang, th);
-                    if (strcmp(w, "not a word in the other layout") == 0 &&
-                        (AutoSwitch::NotRussian(ty, th, lang, otherLang, spellEvenCaps, suggestions(lay)) ||
-                         AutoSwitch::Implausible(ty, th, lang, otherLang, spellEvenCaps, suggestions(lay))))
-                        return true;
-                    if ((strcmp(w, "abbreviation") == 0 || strcmp(w, "no vowels (an abbreviation)") == 0 ||
-                         strcmp(w, "not a word in the other layout") == 0) &&
-                        AutoSwitch::CapsNotRussian(ty, th, lang, otherLang, spellEvenCaps, suggestions(lay)))
-                        return true;
-                    return allowShort && AutoSwitch::ShortTail(ty, th, lang, otherLang);
-                };
-                const size_t tailAt = AutoSwitch::HyphenTail(
-                    typed, there, lang, spellEvenCaps,
-                    [&](const std::wstring& ty, const std::wstring& th) { return partSwitches(ty, th, true); }, otherLang);
-                if (!tailAt) {
-                    const size_t headEnd = !atSign
-                        ? AutoSwitch::HyphenHead(
-                              typed, there, lang, spellEvenCaps,
-                              [&](const std::wstring& ty, const std::wstring& th) { return partSwitches(ty, th, false); },
-                              otherLang)
-                        : 0;
-                    if (!headEnd) {
-                        m_autoNo = { typed, why };
-                        continue;
-                    }
-                    if (IsPasswordUia()) return no("a password field", false);
-                    if (!KeyHold::Claim(m_holdId)) return no("too late: the keys went on", false);
-                    KeyHold::Claimed claimed{ m_holdId };
-                    const std::wstring from = TailText(m_cycleList, wordBegin, wordBegin + headEnd, lay);
-                    LOG_ANY(L"autoswitch: {} -> the part before the hyphen, {}", typed, there.substr(0, headEnd));
-                    m_autoNo = {};
-                    RetypeTail(wordBegin, wordBegin + headEnd, other, lay);
-                    if (!CaretStop()()) {
-                        const std::wstring to = TailText(m_cycleList, wordBegin, wordBegin + headEnd, other);
-                        m_autoSwitched = { .word = AutoSwitch::Lower(AutoSwitch::Letters(from).core), .at = GetTickCount64(),
-                                           .size = m_cycleList.Size(), .typed = from, .there = to, .wordTyped = from,
-                                           .wordThere = to, .from = lay, .to = lay, .span = total - wordBegin,
-                                           .retro = headEnd, .pair = true, .total = m_cycleList.Total(),
-                                           .changes = m_cycleList.Changes() };
-                        RememberSwitch(from, to);
-                        Journal("switched", from, to, "the part before a hyphen");
-                    }
-                    return true;
-                }
-                if (IsPasswordUia()) return no("a password field", false);
-                if (!KeyHold::Claim(m_holdId)) return no("too late: the keys went on", false);
-                KeyHold::Claimed claimed{ m_holdId };
-                const size_t first = wordBegin + tailAt;
-                const std::wstring from = TailText(m_cycleList, first, wordEnd, lay);
-                LOG_ANY(L"autoswitch: {} -> the part after the hyphen, {}", typed, there.substr(tailAt));
-                m_autoNo = {};
-                if (!SwitchTail(first, other, true)) return true;
-                const std::wstring to = TailText(m_cycleList, first, wordEnd, other);
-                m_autoSwitched = { .word = AutoSwitch::Lower(AutoSwitch::Letters(from).core), .at = GetTickCount64(),
-                                   .size = m_cycleList.Size(), .typed = from, .there = to, .wordTyped = from, .wordThere = to,
-                                   .from = lay, .to = other, .span = total - first, .total = m_cycleList.Total(),
-                                   .changes = m_cycleList.Changes() };
-                m_lastAutoSwitch = GetTickCount64();
-                m_lastSwitchedTyped = AutoSwitch::Lower(AutoSwitch::Letters(from).core);
-                m_lastSwitchedEarly = false;
-                RememberSwitch(from, to);
-                Journal("switched", from, to, "the part after a hyphen");
-                return true;
-            }
+        if (!atSign && !(m_autoSwitched.early && m_autoSwitched.ends == m_wordEnds)) {
+            m_lastAutoSwitch = 0;
+            m_lastSwitchedTyped.clear();
+            m_lastSwitchedEarly = false;
         }
-        // Короткие слова перед ним, набранные так же ("f" перед "vj;yj"), - вместе с ним.
-        const size_t begin = RetroBegin(m_cycleList, tail, fixedBefore, fixedWord, lay, other, exceptions,
-                                        AutoSwitch::Letters(there).core.size());
-        const bool retro = !tail.empty() && begin < tail[0].begin;
-        // Одно короткое слово без соседа-подтверждения ждёт: его переведёт следующее слово, если переключится.
-        if (shortWord == AutoSwitch::Short::WithPartner && !retro) {
-            LOG_ANY(L"autoswitch: {} / {}: a short word alone, waits for the next word", typed, there);
-            m_autoNo = { typed, "a short word alone" };
-            continue;
-        }
+        return false;
+    }
+
+    const HKL other = candidateHkls[decision.targetIndex];
+    const std::wstring& there = candidates[decision.targetIndex].converted;
+
+    if (decision.kind == AutoSwitch::SwitchKind::NumberFix) {
         if (IsPasswordUia()) return no("a password field", false);
         if (!KeyHold::Claim(m_holdId)) return no("too late: the keys went on", false);
         KeyHold::Claimed claimed{ m_holdId };
-        LOG_ANY(L"autoswitch: {} -> {}{}", typed, there,
-                !force ? (foreign ? L" (" + StrUtils::Convert(std::string(foreign)) + L")" : std::wstring()) :
-                address ? L" (an address)" : known ? L" (a known abbreviation)" : L" (switch always)");
+        const size_t keep = decision.sliceBegin;
+        LOG_ANY(L"autoswitch: {} -> {}: a number, its signs only (keeping {}), the layout stays", typed, there, keep);
         m_autoNo = {};
-        // Переводятся те же клавиши, что проверены (слово до пробела), с короткими словами перед ним.
-        const size_t first = retro ? begin : wordBegin;
-        auto trimmed = [](std::wstring s) {
-            while (!s.empty() && s.back() == L' ') s.pop_back();
-            return s;
-        };
-        const std::wstring from = TailText(m_cycleList, first, wordEnd, lay);
-        const std::wstring retroFrom = trimmed(TailText(m_cycleList, first, wordBegin, lay));
-        if (!SwitchTail(first, other, true)) return true;
-        // В журнал - как на экране (буфер - тоже): перепечатка могла сделать i заглавной, исправить ДВе ЗАглавные.
-        const std::wstring to = TailText(m_cycleList, first, wordEnd, other);
-        const std::wstring retroTo = trimmed(TailText(m_cycleList, first, wordBegin, other));
-        m_autoSwitched = { .word = AutoSwitch::Lower(AutoSwitch::Letters(typed).core), .at = GetTickCount64(),
-                           .size = m_cycleList.Size(), .typed = from, .there = to, .wordTyped = typed,
-                           .wordThere = TailText(m_cycleList, wordBegin, wordEnd, other), .retroTyped = retroFrom,
-                           .retroThere = retroTo, .from = lay, .to = other, .span = total - first,
-                           .retro = wordBegin - first, .pair = shortWord == AutoSwitch::Short::WithPartner,
-                           .total = m_cycleList.Total(), .changes = m_cycleList.Changes() };
-        m_lastAutoSwitch = GetTickCount64();
-        m_lastSwitchedTyped = AutoSwitch::Lower(AutoSwitch::Letters(typed).core);
-        m_lastSwitchedEarly = false;
-        RememberSwitch(typed, there);
-        Journal("switched", from, to, foreign ? foreign : "");
+        if (FixNumberSigns(wordBegin + keep, other))
+            Journal("switched", typed, typed.substr(0, keep) + there.substr(keep), "a number: its signs only, the layout stays");
         return true;
     }
-    if (!atSign && !(m_autoSwitched.early && m_autoSwitched.ends == m_wordEnds)) {
-        m_lastAutoSwitch = 0;
-        m_lastSwitchedTyped.clear();
-        m_lastSwitchedEarly = false;
+
+    if (decision.kind == AutoSwitch::SwitchKind::HyphenHead) {
+        if (IsPasswordUia()) return no("a password field", false);
+        if (!KeyHold::Claim(m_holdId)) return no("too late: the keys went on", false);
+        KeyHold::Claimed claimed{ m_holdId };
+        const size_t headEnd = decision.sliceEnd;
+        const std::wstring from = TailText(m_cycleList, wordBegin, wordBegin + headEnd, lay);
+        LOG_ANY(L"autoswitch: {} -> the part before the hyphen, {}", typed, there.substr(0, headEnd));
+        m_autoNo = {};
+        RetypeTail(wordBegin, wordBegin + headEnd, other, lay);
+        if (!CaretStop()()) {
+            const std::wstring to = TailText(m_cycleList, wordBegin, wordBegin + headEnd, other);
+            m_autoSwitched = { .word = AutoSwitch::Lower(AutoSwitch::Letters(from).core), .at = GetTickCount64(),
+                               .size = m_cycleList.Size(), .typed = from, .there = to, .wordTyped = from,
+                               .wordThere = to, .from = lay, .to = lay, .span = total - wordBegin,
+                               .retro = headEnd, .pair = true, .total = m_cycleList.Total(),
+                               .changes = m_cycleList.Changes() };
+            RememberSwitch(from, to);
+            Journal("switched", from, to, "the part before a hyphen");
+        }
+        return true;
     }
-    return false;
+
+    if (decision.kind == AutoSwitch::SwitchKind::HyphenTail) {
+        if (IsPasswordUia()) return no("a password field", false);
+        if (!KeyHold::Claim(m_holdId)) return no("too late: the keys went on", false);
+        KeyHold::Claimed claimed{ m_holdId };
+        const size_t tailAt = decision.sliceBegin;
+        const size_t first = wordBegin + tailAt;
+        const std::wstring from = TailText(m_cycleList, first, wordEnd, lay);
+        LOG_ANY(L"autoswitch: {} -> the part after the hyphen, {}", typed, there.substr(tailAt));
+        m_autoNo = {};
+        if (!SwitchTail(first, other, true)) return true;
+        const std::wstring to = TailText(m_cycleList, first, wordEnd, other);
+        m_autoSwitched = { .word = AutoSwitch::Lower(AutoSwitch::Letters(from).core), .at = GetTickCount64(),
+                           .size = m_cycleList.Size(), .typed = from, .there = to, .wordTyped = from, .wordThere = to,
+                           .from = lay, .to = other, .span = total - first, .total = m_cycleList.Total(),
+                           .changes = m_cycleList.Changes() };
+        m_lastAutoSwitch = GetTickCount64();
+        m_lastSwitchedTyped = AutoSwitch::Lower(AutoSwitch::Letters(from).core);
+        m_lastSwitchedEarly = false;
+        RememberSwitch(from, to);
+        Journal("switched", from, to, "the part after a hyphen");
+        return true;
+    }
+
+    // WholeWord
+    if (IsPasswordUia()) return no("a password field", false);
+    if (!KeyHold::Claim(m_holdId)) return no("too late: the keys went on", false);
+    KeyHold::Claimed claimed{ m_holdId };
+    if (decision.retroCount) LOG_ANY(L"autoswitch: and {} words before it", decision.retroCount);
+    const bool force = decision.isForced || decision.isAddress || decision.isKnownShort;
+    LOG_ANY(L"autoswitch: {} -> {}{}", typed, there,
+            !force ? (decision.foreignNote ? L" (" + StrUtils::Convert(std::string(decision.foreignNote)) + L")" : std::wstring())
+            : decision.isAddress ? L" (an address)" : decision.isKnownShort ? L" (a known abbreviation)" : L" (switch always)");
+    m_autoNo = {};
+    const size_t begin = (!tail.empty() && decision.retroCount > 0 && decision.retroCount < tail.size())
+        ? tail[decision.retroCount].begin : wordBegin;
+    const size_t first = begin < wordBegin ? begin : wordBegin;
+    auto trimmed = [](std::wstring s) {
+        while (!s.empty() && s.back() == L' ') s.pop_back();
+        return s;
+    };
+    const std::wstring from = TailText(m_cycleList, first, wordEnd, lay);
+    const std::wstring retroFrom = trimmed(TailText(m_cycleList, first, wordBegin, lay));
+    if (!SwitchTail(first, other, true)) return true;
+    const std::wstring to = TailText(m_cycleList, first, wordEnd, other);
+    const std::wstring retroTo = trimmed(TailText(m_cycleList, first, wordBegin, other));
+    m_autoSwitched = { .word = AutoSwitch::Lower(AutoSwitch::Letters(typed).core), .at = GetTickCount64(),
+                       .size = m_cycleList.Size(), .typed = from, .there = to, .wordTyped = typed,
+                       .wordThere = TailText(m_cycleList, wordBegin, wordEnd, other), .retroTyped = retroFrom,
+                       .retroThere = retroTo, .from = lay, .to = other, .span = total - first,
+                       .retro = wordBegin - first, .pair = decision.isPair,
+                       .total = m_cycleList.Total(), .changes = m_cycleList.Changes() };
+    m_lastAutoSwitch = GetTickCount64();
+    m_lastSwitchedTyped = AutoSwitch::Lower(AutoSwitch::Letters(typed).core);
+    m_lastSwitchedEarly = false;
+    RememberSwitch(typed, there);
+    Journal("switched", from, to, decision.foreignNote ? decision.foreignNote : "");
+    return true;
 }
 
 bool WorkerImplement::AutoSwitchAtSign() {
@@ -970,7 +850,8 @@ void WorkerImplement::AutoSwitchEarly() {
         if (m_autoWord.boundary != 1) minLetters++;
     }
     const std::wstring lang = Utils::GetNameForHKL_simple(lay);
-    bool later = false;
+    std::vector<HKL> candidateHkls;
+    std::vector<AutoSwitch::CandidateLayout> candidates;
     for (HKL other : cfg->layouts_info.EnabledLayouts()) {
         if (other == lay) continue;
         std::wstring there;
@@ -983,97 +864,60 @@ void WorkerImplement::AutoSwitchEarly() {
             there += c;
         }
         if (there.empty()) continue;
-        // Те же буквы и там (русская и украинская раскладки): ждать буквы, которая их различит (ы - і).
-        if (AutoSwitch::Lower(there) == AutoSwitch::Lower(typed)) {
-            later = true;
-            continue;
-        }
-        const std::wstring otherLang = Utils::GetNameForHKL_simple(other);
-        // Свои слова ("Переключать всегда", в нужном виде: mofii) - тоже начала слов: "ьщаш" - mofi…
-        auto forcedStarts = [&](const std::wstring& w) {
-            const std::wstring l = WordStart::Lower(w);
-            for (const auto& f : forced) {
-                const std::wstring fl = WordStart::Lower(f);
-                if (fl.size() > l.size() && fl.compare(0, l.size(), l) == 0) return true;
-            }
-            return false;
-        };
-        auto thereStarts = [&](const std::wstring& w) { return WordStart::There(w, otherLang) || forcedStarts(w); };
-        // Слово из "Переключать всегда" набрано целиком - сейчас, не дожидаясь пробела, если так не начинается ни одно
-        // слово своего языка. Правило ниже смотрит и на букву раньше, а "рее" - начало "реестр": выученное "http"
-        // ("реез") переключалось только на пробеле (Дмитрий 07.10). Прописные - как с заглавной: "АИЩ" словарь считает
-        // словом, и выученное FBO ждало пробела (Дмитрий, 22.10.2026; WordStart::TypedEvenCaps). Начало более длинного
-        // слова из "Не переключать" - тоже ждёт пробела (ExceptionAhead).
-        const bool forcedWhole = AutoSwitch::Forced(typed, there, forced) &&
-            !AutoSwitch::Excepted(typed, there, exceptions) && !AutoSwitch::ExceptionAhead(typed, there, exceptions) &&
-            !WordStart::TypedEvenCaps(AutoSwitch::Letters(typed).core, lang);
-        auto spellEvenCaps = [&](const std::wstring& w) { return WordStart::CheckWordEvenCaps(w, lang); };
-        // И сокращение или слово за которым дефис ("ЕСЗ-" - "TCP-", "ШЗ-" - "IP-", "ПшеРги-" - "GitHub-"): часть до
-        // дефиса кончилась (KnownShortBeforeHyphen, WordBeforeHyphen).
-        const bool shortWhole = !forcedWhole && cfg->autoswitch_early &&
-            (AutoSwitch::KnownShortEarly(typed, there, lang, otherLang, minLetters, exceptions, spellEvenCaps) ||
-             AutoSwitch::KnownShortBeforeHyphen(typed, there, lang, otherLang, minLetters, exceptions, spellEvenCaps) ||
-             AutoSwitch::WordBeforeHyphen(typed, there, lang, otherLang, minLetters, exceptions));
-        auto verdict = (forcedWhole || shortWhole) ? AutoSwitch::EarlyVerdict{ AutoSwitch::Early::Switch, nullptr }
-            : !cfg->autoswitch_early ? AutoSwitch::EarlyVerdict{ AutoSwitch::Early::Never, "a word of Always switch only" }
-            : AutoSwitch::DecideEarly(typed, there, minLetters, exceptions,
-                                      [&](const std::wstring& w) { return WordStart::Typed(w, lang); }, thereStarts);
-        // "Не в этом слове" (заглавная внутри, аббревиатура) - но там начало слова из "Переключать всегда" или встроенного
-        // списка (четыре и больше букв: "РЕЬД" - HTML): ждать его целиком. "ЬЩАш" - заглавная внутри, решение "никогда" на
-        // четвёртой букве, и "ЬЩАшш" - MOFii переключалось только на пробеле, а "реез" - http сразу (Дмитрий 07.10).
-        auto shortStarts = [&](const std::wstring& w) {
-            const std::wstring l = WordStart::Lower(w), code = WordStart::Lower(otherLang.substr(0, 2));
-            auto in = [&](const Rules::Words& list) {
-                return std::ranges::any_of(list, [&](const std::wstring& v) {
-                    return v.size() > l.size() && v.starts_with(l);
-                });
-            };
-            const Rules::Lists& rules = Rules::Current();
-            return code == L"en" ? in(rules.shortEn) : code == L"ru" ? in(rules.shortRu) : false;
-        };
-        if (verdict.what == AutoSwitch::Early::Never && (forcedStarts(there) || shortStarts(there)) &&
-            !AutoSwitch::Excepted(typed, there, exceptions))
-            verdict = { AutoSwitch::Early::NotYet, "a beginning of a word of Always switch" };
-        if (verdict.what != AutoSwitch::Early::Switch) {
-            later = later || verdict.what == AutoSwitch::Early::NotYet;
-            LOG_ANY(L"autoswitch early: {} / {}: {}, {}", typed, there,
-                    verdict.what == AutoSwitch::Early::NotYet ? L"not yet" : L"no",
-                    LogPlain(std::wstring(verdict.why, verdict.why + strlen(verdict.why))));
-            continue;
-        }
-        if (IsPasswordUia()) return never("a password field");
-        if (!KeyHold::Claim(m_holdId)) return; // пока решали, придержку отпустили (3 с): пальцы печатают дальше
-        KeyHold::Claimed claimed{ m_holdId };
-        LOG_ANY(L"autoswitch early: {} -> {}", typed, there);
-        KeyHold::earlyDone = true;
-        // Короткие слова перед ним, набранные так же ("f" перед "vj;y"), - вместе с ним.
-        const size_t total = m_cycleList.Size(), wordBegin = tail.empty() ? total - keys.size() : tail[0].begin;
-        const size_t begin = tail.empty() ? wordBegin : RetroBegin(m_cycleList, tail, fixedBefore, fixedWord, lay, other, exceptions);
-        const std::wstring more(1, kUnfinished);
-        const std::wstring from = TailText(m_cycleList, begin, total, lay) + more;
-        std::wstring retroFrom = TailText(m_cycleList, begin, wordBegin, lay);
-        while (!retroFrom.empty() && retroFrom.back() == L' ') retroFrom.pop_back();
-        // Как "Исправить последнее слово", но слово не кончилось: его буквы в буфере остаются одним словом (без
-        // SetSeparateLast) - конец слова проверит его целиком, "Исправить последнее слово" вернёт целиком.
-        if (!SwitchTail(begin, other, false)) return;
-        // В журнал - как на экране (i заглавная, ДВе ЗАглавные исправлены).
-        const std::wstring to = TailText(m_cycleList, begin, total, other) + more;
-        std::wstring retroTo = TailText(m_cycleList, begin, wordBegin, other);
-        while (!retroTo.empty() && retroTo.back() == L' ') retroTo.pop_back();
-        m_autoSwitched = { .word = AutoSwitch::Lower(AutoSwitch::Letters(typed).core), .at = GetTickCount64(),
-                           .size = m_cycleList.Size(), .typed = from, .there = to, .wordTyped = typed + more,
-                           .wordThere = TailText(m_cycleList, wordBegin, total, other) + more, .retroTyped = retroFrom,
-                           .retroThere = retroTo, .early = true,
-                           .ends = m_wordEnds, .from = lay, .to = other, .span = total - begin, .retro = wordBegin - begin,
-                           .total = m_cycleList.Total(), .changes = m_cycleList.Changes() };
-        m_lastAutoSwitch = GetTickCount64();
-        m_lastSwitchedTyped = AutoSwitch::Lower(AutoSwitch::Letters(typed).core);
-        m_lastSwitchedEarly = true;
-        RememberSwitch(typed, there);
-        Journal("switched", from, to);
+        candidateHkls.push_back(other);
+        candidates.push_back({ Utils::GetNameForHKL_simple(other), std::move(there), {} });
+    }
+
+    AutoSwitch::WordContext ctx;
+    ctx.earlyMinLetters = minLetters;
+    ctx.earlyEnabled = cfg->autoswitch_early;
+    if (tail.size() >= 2 && tail[1].lay == lay)
+        ctx.prevTypedSameLayout = TailText(m_cycleList, tail[1].begin, tail[1].end, lay);
+    else if (tail.size() < 2 && fixedBefore && fixedWord.begin < fixedWord.end &&
+             m_cycleList.LayAt(fixedWord.end - 1) == lay)
+        ctx.prevTypedSameLayout = TailText(m_cycleList, fixedWord.begin, fixedWord.end, lay);
+    ctx.lazyRetroWords = [&](size_t idx) {
+        return tail.empty() ? std::vector<AutoSwitch::RetroWord>{}
+                            : BuildRetroWords(m_cycleList, tail, fixedBefore, fixedWord, lay, candidateHkls[idx]);
+    };
+
+    const AutoSwitch::DefaultDictionaryProvider dict;
+    const auto decision = AutoSwitch::DecideMidWord(typed, lang, candidates, ctx, exceptions, forced, dict);
+    if (decision.verdict != AutoSwitch::Early::Switch) {
+        if (decision.verdict == AutoSwitch::Early::Never) never(decision.reason ? decision.reason : "nothing to switch to");
         return;
     }
-    if (!later) never("nothing to switch to");
+
+    if (IsPasswordUia()) return never("a password field");
+    if (!KeyHold::Claim(m_holdId)) return; // пока решали, придержку отпустили (3 с): пальцы печатают дальше
+    KeyHold::Claimed claimed{ m_holdId };
+    const HKL other = candidateHkls[decision.targetIndex];
+    const std::wstring& there = candidates[decision.targetIndex].converted;
+    LOG_ANY(L"autoswitch early: {} -> {}", typed, there);
+    KeyHold::earlyDone = true;
+    const size_t total = m_cycleList.Size(), wordBegin = tail.empty() ? total - keys.size() : tail[0].begin;
+    const size_t begin = (!tail.empty() && decision.retroCount > 0 && decision.retroCount < tail.size())
+        ? tail[decision.retroCount].begin : wordBegin;
+    if (decision.retroCount) LOG_ANY(L"autoswitch: and {} words before it", decision.retroCount);
+    const std::wstring more(1, kUnfinished);
+    const std::wstring from = TailText(m_cycleList, begin, total, lay) + more;
+    std::wstring retroFrom = TailText(m_cycleList, begin, wordBegin, lay);
+    while (!retroFrom.empty() && retroFrom.back() == L' ') retroFrom.pop_back();
+    if (!SwitchTail(begin, other, false)) return;
+    const std::wstring to = TailText(m_cycleList, begin, total, other) + more;
+    std::wstring retroTo = TailText(m_cycleList, begin, wordBegin, other);
+    while (!retroTo.empty() && retroTo.back() == L' ') retroTo.pop_back();
+    m_autoSwitched = { .word = AutoSwitch::Lower(AutoSwitch::Letters(typed).core), .at = GetTickCount64(),
+                       .size = m_cycleList.Size(), .typed = from, .there = to, .wordTyped = typed + more,
+                       .wordThere = TailText(m_cycleList, wordBegin, total, other) + more, .retroTyped = retroFrom,
+                       .retroThere = retroTo, .early = true,
+                       .ends = m_wordEnds, .from = lay, .to = other, .span = total - begin, .retro = wordBegin - begin,
+                       .total = m_cycleList.Total(), .changes = m_cycleList.Changes() };
+    m_lastAutoSwitch = GetTickCount64();
+    m_lastSwitchedTyped = AutoSwitch::Lower(AutoSwitch::Letters(typed).core);
+    m_lastSwitchedEarly = true;
+    RememberSwitch(typed, there);
+    Journal("switched", from, to);
 }
 
 void WorkerImplement::WarmUpEarly() {

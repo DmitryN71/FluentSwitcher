@@ -12,6 +12,7 @@
 #include "LayoutConvert.h"
 #include "RulesFile.h"
 #include "AutoSwitch.h"
+#include "AutoSwitchEngine.h"
 #include "WordStart.h"
 
 #include <algorithm>
@@ -60,69 +61,19 @@ static bool Switches(const std::wstring& typed, HKL lay, size_t minLetters, cons
 	const HKL other = lay == en ? ru : en;
 	const std::wstring alt = LayoutConvert::Convert(typed, lay, other);
 	if (there) *there = alt;
-	if (AutoSwitch::Address(typed, alt) &&
-	    (std::any_of(typed.begin(), typed.end(), iswdigit) || WordStart::CheckWord(typed, Lang(lay)) != SpellCheck::Result::Word) &&
-	    !AutoSwitch::Excepted(typed, alt, exceptions)) {
-		if (why) *why = "an address";
-		return true;
-	}
-	// As the engine (1.5.12): an abbreviation of the built-in lists, no dictionary decides it ("ГЫИ" - USB).
-	if (AutoSwitch::KnownShort(typed, alt, Lang(lay), Lang(other), SpellEvenCaps(lay)) &&
-	    !AutoSwitch::Excepted(typed, alt, exceptions)) {
-		if (why) *why = "a known abbreviation";
-		return true;
-	}
-	// As the engine (1.5.6): a word in CAPITALS from five letters - decided as one with a capital, not an abbreviation.
-	const bool caps = AutoSwitch::CapsWord(typed, alt);
-	const std::wstring typedAs = caps ? AutoSwitch::Titled(typed) : typed, altAs = caps ? AutoSwitch::Titled(alt) : alt;
-	const char* skip = AutoSwitch::Skip(typedAs, altAs, minLetters, exceptions);
-	if (why) *why = skip ? skip : "dictionaries";
-	if (skip && (strcmp(skip, "abbreviation") == 0 || strcmp(skip, "no vowels (an abbreviation)") == 0) &&
-	    !AutoSwitch::Excepted(typed, alt, exceptions) &&
-	    AutoSwitch::CapsNotRussian(typed, alt, Lang(lay), Lang(other), SpellEvenCaps(lay), Suggestions(lay))) {
-		if (why) *why = "capitals no Russian word has";
-		return true;
-	}
-	if (skip) return false;
-	auto spell = [](std::wstring lang) { return [lang](const std::wstring& w) { return WordStart::CheckWord(w, lang); }; };
-	auto suggest = [lang = Lang(lay)](const std::wstring& w) {
-		return noTypoGuard ? std::vector<std::wstring>{} : SpellCheck::Suggest(w, lang);
-	};
-	auto suggestThere = [lang = Lang(other)](const std::wstring& w) {
-		return noTypoThere ? std::vector<std::wstring>{} : SpellCheck::Suggest(w, lang);
-	};
-	const char* w = AutoSwitch::DecideWhy(typedAs, altAs, spell(Lang(lay)), spell(Lang(other)), suggest, suggestThere,
-	                                      ShortWords::TrustDictionary(Lang(lay)), Lang(lay));
-	if (w && strcmp(w, "looks like a typo") == 0 &&
-	    AutoSwitch::FrequentThereNotTypo(altAs, Lang(other), AutoSwitch::Context::Start))
-		w = nullptr;
-	// As the engine (1.5.16): an abbreviation of its own language before a hyphen ("PHP-yt") is not switched whole.
-	if (!w && AutoSwitch::OwnAbbreviationPart(typed, alt, Lang(lay), Lang(other)))
-		w = "an abbreviation of its own language before a hyphen";
-	// ... and what no Russian word looks like, when there is no word there ("Ыфин" - Saby).
-	if (w && strcmp(w, "not a word in the other layout") == 0 &&
-	    AutoSwitch::NotRussian(typed, alt, Lang(lay), Lang(other), SpellEvenCaps(lay), Suggestions(lay))) {
-		if (why) *why = "not a Russian word";
-		return true;
-	}
-	// ... or letters that its language hardly has, and there few such (1.5.20: "ФЗЛЬшккщк" - APKMirror).
-	if (w && strcmp(w, "not a word in the other layout") == 0 &&
-	    AutoSwitch::Implausible(typed, alt, Lang(lay), Lang(other), SpellEvenCaps(lay), Suggestions(lay))) {
-		if (why) *why = "letters unusual for its language";
-		return true;
-	}
-	// ... or capitals no Russian word has, an abbreviation out of the lists (1.6.0: "ЫЙЕ" - SQT).
-	if (w && strcmp(w, "not a word in the other layout") == 0 && !AutoSwitch::Excepted(typed, alt, exceptions) &&
-	    AutoSwitch::CapsNotRussian(typed, alt, Lang(lay), Lang(other), SpellEvenCaps(lay), Suggestions(lay))) {
-		if (why) *why = "capitals no Russian word has";
-		return true;
-	}
-	if (w) {
-		if (why) *why = w;
-		return false;
-	}
-	if (why) *why = "a frequent short word as typed"; // as the engine: "5 шт" - not "5 in"
-	return !AutoSwitch::FrequentAsTyped(typed, Lang(lay), alt);
+	AutoSwitch::DefaultDictionaryProvider dict;
+	AutoSwitch::WordContext ctx;
+	ctx.minLetters = minLetters;
+	ctx.allowNumberFix = false;
+	ctx.allowShortWord = false;
+	ctx.allowHyphenTail = false;
+	ctx.allowHyphenHead = false;
+	ctx.disableTypoGuard = noTypoGuard;
+	ctx.disableTypoThere = noTypoThere;
+	std::vector<AutoSwitch::CandidateLayout> cands{ { Lang(other), alt, {} } };
+	const auto d = AutoSwitch::DecideEndOfWord(typed, Lang(lay), cands, ctx, exceptions, {}, dict);
+	if (why) *why = d.reason ? d.reason : "dictionaries";
+	return d.kind == AutoSwitch::SwitchKind::WholeWord;
 }
 
 static void Expect(const wchar_t* typed, HKL lay, bool want, size_t minLetters = 2, std::vector<std::wstring> exceptions = {}) {
@@ -137,29 +88,19 @@ static void Expect(const wchar_t* typed, HKL lay, bool want, size_t minLetters =
 
 // In the middle of a word: the engine's decision on the letters typed so far in `lay` (AutoSwitchEarly).
 static AutoSwitch::EarlyVerdict EarlyDecision(const std::wstring& typed, HKL lay, size_t minLetters,
-                                              const std::vector<std::wstring>& exceptions, std::wstring* there = nullptr) {
+                                              const std::vector<std::wstring>& exceptions, std::wstring* there = nullptr,
+                                              const std::wstring& prevTypedSameLayout = {}) {
 	const HKL other = lay == en ? ru : en;
 	const std::wstring alt = LayoutConvert::Convert(typed, lay, other);
 	if (there) *there = alt;
-	if (AutoSwitch::KnownShortEarly(typed, alt, Lang(lay), Lang(other), minLetters, exceptions, SpellEvenCaps(lay)) ||
-	    AutoSwitch::KnownShortBeforeHyphen(typed, alt, Lang(lay), Lang(other), minLetters, exceptions, SpellEvenCaps(lay)) ||
-	    AutoSwitch::WordBeforeHyphen(typed, alt, Lang(lay), Lang(other), minLetters, exceptions))
-		return { AutoSwitch::Early::Switch, nullptr };
-	auto v = AutoSwitch::DecideEarly(typed, alt, minLetters, exceptions,
-	                                 [l = Lang(lay)](const std::wstring& w) { return WordStart::Typed(w, l); },
-	                                 [l = Lang(other)](const std::wstring& w) { return WordStart::There(w, l); });
-	if (v.what == AutoSwitch::Early::Never && !AutoSwitch::Excepted(typed, alt, exceptions)) {
-		const std::wstring l = WordStart::Lower(alt), code = WordStart::Lower(Lang(other).substr(0, 2));
-		auto in = [&](const Rules::Words& list) {
-			return std::ranges::any_of(list, [&](const std::wstring& sv) {
-				return sv.size() > l.size() && sv.starts_with(l);
-			});
-		};
-		const Rules::Lists& rules = Rules::Current();
-		if (code == L"en" ? in(rules.shortEn) : code == L"ru" ? in(rules.shortRu) : false)
-			v = { AutoSwitch::Early::NotYet, "a beginning of a word of Always switch" };
-	}
-	return v;
+	AutoSwitch::DefaultDictionaryProvider dict;
+	AutoSwitch::WordContext ctx;
+	ctx.earlyMinLetters = minLetters;
+	ctx.earlyEnabled = true;
+	ctx.prevTypedSameLayout = prevTypedSameLayout;
+	std::vector<AutoSwitch::CandidateLayout> cands{ { Lang(other), alt, {} } };
+	const auto d = AutoSwitch::DecideMidWord(typed, Lang(lay), cands, ctx, exceptions, {}, dict);
+	return { d.verdict, d.reason };
 }
 
 static void ExpectEarly(const wchar_t* typed, HKL lay, AutoSwitch::Early want, size_t minLetters = AutoSwitch::kEarlyMin,
@@ -304,53 +245,36 @@ static Simulated Simulate(const std::vector<std::wstring>& tokens, HKL start, bo
 			// At its end.
 			const HKL other = Other(cur);
 			const std::wstring typed = w.Text(cur), there = w.Text(other);
-			bool sw = AutoSwitch::Forced(typed, there, forced) ||
-				AutoSwitch::KnownShort(typed, there, Lang(cur), Lang(other), SpellEvenCaps(cur));
-			const char* why = nullptr;
-			if (!sw) {
-				// As the engine: CAPITALS from four letters - as a word with a capital (AutoSwitch::CapsWord; "ОЩШТ" - JOIN).
-				const bool caps = AutoSwitch::CapsWord(typed, there);
-				const std::wstring typedAs = caps ? AutoSwitch::Titled(typed) : typed;
-				const std::wstring thereAs = caps ? AutoSwitch::Titled(there) : there;
-				why = AutoSwitch::Skip(typedAs, thereAs, 2, {});
-				if (!why) why = AutoSwitch::DecideWhy(typedAs, thereAs, Spell(cur), Spell(other),
-				                                      [l = Lang(cur)](const std::wstring& x) { return SpellCheck::Suggest(x, l); },
-				                                      [l = Lang(other)](const std::wstring& x) {
-					                                      return noTypoThere ? std::vector<std::wstring>{} : SpellCheck::Suggest(x, l);
-				                                      },
-				                                      ShortWords::TrustDictionary(Lang(cur)), Lang(cur));
-				if (why && strcmp(why, "looks like a typo") == 0) {
-					const auto ctx = ContextFor(shown, cur);
-					const bool partner = ctx != AutoSwitch::Context::Same && !shown.empty() &&
-						AutoSwitch::Letters(shown.back().Text(cur)).core.size() >= 2 &&
-						RetroConvert(shown, cur, other, false, AutoSwitch::Letters(thereAs).core.size()) > 0;
-					if (AutoSwitch::FrequentThereNotTypo(thereAs, Lang(other), ctx, partner))
-						why = nullptr;
+			std::vector<AutoSwitch::RetroWord> retroWords;
+			for (int i = (int)shown.size() - 1; i >= 0 && retroWords.size() < 5; i--) {
+				if (shown[i].fixed) {
+					if (!retroWords.empty()) {
+						retroWords.back().fixedAfter = true;
+						retroWords.back().sentenceBefore =
+							shown[i].lay == cur && AutoSwitch::BreaksDesignation(shown[i].Text(cur));
+					}
+					break;
 				}
-				if (!why && AutoSwitch::OwnAbbreviationPart(typed, there, Lang(cur), Lang(other)))
-					why = "an abbreviation of its own language before a hyphen";
-				if (why && strcmp(why, "not a word in the other layout") == 0 &&
-				    (AutoSwitch::NotRussian(typed, there, Lang(cur), Lang(other), SpellEvenCaps(cur), Suggestions(cur)) ||
-				     AutoSwitch::Implausible(typed, there, Lang(cur), Lang(other), SpellEvenCaps(cur), Suggestions(cur))))
-					why = nullptr;
-				if (why && (strcmp(why, "abbreviation") == 0 || strcmp(why, "no vowels (an abbreviation)") == 0 ||
-				            strcmp(why, "not a word in the other layout") == 0) &&
-				    AutoSwitch::CapsNotRussian(typed, there, Lang(cur), Lang(other), SpellEvenCaps(cur), Suggestions(cur)))
-					why = nullptr;
-				if (!why && AutoSwitch::FrequentAsTyped(typed, Lang(cur), there)) why = "a frequent short word as typed";
-				if (why && (strcmp(why, "too short") == 0 || strcmp(why, "a word as typed") == 0 ||
-				            strcmp(why, "a short word with a sign after it") == 0)) {
-					const auto s = AutoSwitch::ShortWord(typed, there, Lang(cur), Lang(other), ContextFor(shown, cur), Spell(cur));
-					const size_t nLetters = AutoSwitch::Letters(there).core.size();
-					if (s == AutoSwitch::Short::Now ||
-					    (s == AutoSwitch::Short::WithPartner && RetroConvert(shown, cur, other, false, nLetters)))
-						why = nullptr;
-				}
-				sw = !why;
+				retroWords.push_back({ shown[i].Text(cur), shown[i].Text(other), shown[i].lay == cur });
 			}
-			if (sw) {
-				const int n = RetroConvert(shown, cur, other, true, AutoSwitch::Letters(there).core.size());
-				r.events.push_back(typed + L" -> " + there + (n ? L" (+" + std::to_wstring(n) + L" before)" : L""));
+			AutoSwitch::DefaultDictionaryProvider dict;
+			AutoSwitch::WordContext ctx;
+			ctx.minLetters = 2;
+			ctx.allowNumberFix = false;
+			ctx.allowShortWord = true;
+			ctx.allowHyphenTail = false;
+			ctx.allowHyphenHead = false;
+			ctx.disableTypoThere = noTypoThere;
+			ctx.prevHas2Letters = !shown.empty() && AutoSwitch::Letters(shown.back().Text(cur)).core.size() >= 2;
+			if (!shown.empty() && shown.back().lay == cur)
+				ctx.prevTypedSameLayout = shown.back().Text(cur);
+			ctx.lazyPrevContext = [&]() { return ContextFor(shown, cur); };
+			std::vector<AutoSwitch::CandidateLayout> cands{ { Lang(other), there, retroWords } };
+			const auto d = AutoSwitch::DecideEndOfWord(typed, Lang(cur), cands, ctx, {}, forced, dict);
+			if (d.kind == AutoSwitch::SwitchKind::WholeWord) {
+				for (size_t k = 0; k < d.retroCount; k++) shown[shown.size() - 1 - k].lay = other;
+				r.events.push_back(typed + L" -> " + there +
+				                   (d.retroCount ? L" (+" + std::to_wstring(d.retroCount) + L" before)" : L""));
 				cur = other;
 				w.lay = cur;
 				w.fixed = true;

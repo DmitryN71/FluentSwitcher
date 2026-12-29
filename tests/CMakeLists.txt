@@ -48,7 +48,11 @@ target_include_directories(test_recorder PRIVATE "${FS_TEST_ROOT}/settings/src")
 set_target_properties(test_recorder PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
 add_test(NAME test_recorder COMMAND test_recorder WORKING_DIRECTORY "${FS_TEST_ROOT}")
 
-fs_add_standalone_test(test_autoswitch test_autoswitch.cpp user32 ole32 windowsapp shell32 oleaut32 uuid advapi32)
+add_executable(test_autoswitch test_autoswitch.cpp "${FS_TEST_ROOT}/src/AutoSwitchEngine.cpp")
+target_compile_definitions(test_autoswitch PRIVATE UNICODE _UNICODE NOMINMAX)
+target_include_directories(test_autoswitch PRIVATE "${FS_TEST_ROOT}/src" "${FS_TEST_ROOT}/src/libtools" "${FS_TEST_ROOT}/extern" "${CMAKE_BINARY_DIR}/generated")
+target_link_libraries(test_autoswitch PRIVATE user32 ole32 windowsapp shell32 oleaut32 uuid advapi32)
+set_target_properties(test_autoswitch PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
 add_test(NAME test_autoswitch_unit COMMAND test_autoswitch --unit --no-spellcheck WORKING_DIRECTORY "${FS_TEST_ROOT}")
 
 # CoreLib-backed tests

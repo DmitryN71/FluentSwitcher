@@ -666,17 +666,19 @@ TStatus WorkerImplement::ProcessRevert(ContextRevert&& ctxRevert) {
         const HKL want = ctxRevert.lay != (HKL)HKL_NEXT ? ctxRevert.lay
             : conf_get_unsafe()->layouts_info.NextEnabledLayout(prevLay);
         if (want && want != prevLay && GetKeyboardLayout(topWndInfo2.threadid_default) == want) {
-            // Нужная раскладка уже стоит (её только что переключил одиночный Shift): второй раз не переключаем.
+            // Нужная раскладка уже стоит (ее только что переключил одиночный Shift): второй раз не переключаем.
+            // topWndInfo2.lay здесь не переписываем: его обновит CheckCurLay() и отправит WM_LayNotif в GUI.
             LOG_ANY(L"layout {} is already there, no switch", (void*)want);
             target = want;
-            topWndInfo2.lay = want;
         }
         else {
-            // Сразу нужную, а не "следующую": если прошлое переключение ещё не дошло, два "следующих" вернули бы назад.
+            // Сразу нужную, а не "следующую": если прошлое переключение еще не дошло, два "следующих" вернули бы назад.
             SetNewLay(want ? want : ctxRevert.lay);
             if (TestFlag(ctxRevert.flags, SW_CLIENT_NO_WAIT_LANG) && want != 0) {
+                // Не переписываем topWndInfo2.lay досрочно, иначе CheckCurLay() не увидит смену раскладки и не
+                // обновит значок в трее, флаги и звук переключения; перепроверим через 15 мс.
                 target = want;
-                topWndInfo2.lay = want;
+                Worker()->PostMsg([](auto p) { p->CheckCurLay(); }, 15);
             }
             else {
                 HKL got = WaitOtherLay(prevLay, IsNotepad() ? 15 : 2, 40);
